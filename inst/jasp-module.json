@@ -1,0 +1,12 @@
+{
+  "name": "jaspMixedModelsNg",
+  "version": "0.1.0",
+  "runtime": "r-ng",
+  "minJaspVersion": "0.96.0",
+  "analyses": [
+    "MixedModelsLMM",
+    "MixedModelsGLMM",
+    "MixedModelsBLMM",
+    "MixedModelsBGLMM"
+  ]
+}

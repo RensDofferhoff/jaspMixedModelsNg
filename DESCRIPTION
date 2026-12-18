@@ -1,0 +1,41 @@
+Package: jaspMixedModelsNg
+Type: Package
+Title: NEO JASP Mixed Models Module (R NG SDK)
+Version: 0.1.0
+Authors@R: person("JASP", "Team", email = "info@jasp-stats.org", role = c("aut", "cre"))
+Description: Complete R Next-Generation port of jaspMixedModels (Linear Mixed Models,
+    Generalized Linear Mixed Models, Bayesian Linear Mixed Models, and Bayesian
+    Generalized Linear Mixed Models) with automatic content-addressed step caching,
+    statistical parity via afex/lme4/lmerTest/emmeans/rstanarm/stanova/loo, and
+    native Vega-Lite v6 plots via jaspGraphsNg.
+License: GPL (>= 2)
+Encoding: UTF-8
+Imports:
+    afex,
+    emmeans,
+    jaspGraphsNg,
+    jaspNg,
+    lme4,
+    lmerTest,
+    loo,
+    mgcv,
+    rstan,
+    rstanarm,
+    stanova,
+    stats,
+    utils
+Suggests:
+    arrow,
+    jsonlite,
+    testthat
+Config/testthat/edition: 3
+Collate:
+    'common.R'
+    'plots.R'
+    'frequentist.R'
+    'bayesian.R'
+    'zzz.R'
+URL: https://github.com/RensDofferhoff/jaspMixedModelsNg
+Remotes:
+    RensDofferhoff/jaspNg,
+    RensDofferhoff/jaspGraphsNg

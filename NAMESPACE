@@ -1,0 +1,8 @@
+export(MODULE)
+export(MixedModelsBGLMM)
+export(MixedModelsBLMM)
+export(MixedModelsGLMM)
+export(MixedModelsLMM)
+import(jaspGraphsNg)
+import(jaspNg)
+import(stats)
