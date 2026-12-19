@@ -202,7 +202,9 @@
           gr <- sub$`_row_id`
 
           if (identical(elem, "violin") && length(gv) >= 2L && stats::sd(gv) > 0) {
-            d <- stats::density(gv, n = 64L)
+            lo_g <- min(gv); hi_g <- max(gv)
+            pad <- max((hi_g - lo_g) * 0.15, 1e-3)
+            d <- stats::density(gv, from = lo_g - pad, to = hi_g + pad, n = 64L)
             pk <- max(d$y); if (!is.finite(pk) || pk <= 0) pk <- 1.0
             hw <- cell_span * min(1.2, max(0.3, as.numeric(opts$plot_element_width)))
             sc <- (d$y / pk) * hw
@@ -685,33 +687,24 @@
     mat <- matrix(arr1[, i, ], nrow = n_iter, ncol = n_ch)
 
     spec <- if (identical(dtype, "traceplot")) {
-      df <- data.frame(
-        iter  = rep(seq_len(n_iter), times = n_ch),
-        value = as.numeric(mat),
-        chain = rep(paste("Chain", seq_len(n_ch)), each = n_iter),
-        stringsAsFactors = FALSE
+      jaspGraphsNg::jg_trace_plot(
+        chains          = mat,
+        parameter_label = lbl,
+        x_label         = "Iteration",
+        width           = 440L,
+        height          = 280L
       )
-      jaspGraphsNg::vl_chart(df) |>
-        jaspGraphsNg::vl_mark_line(strokeWidth = 1.2) |>
-        jaspGraphsNg::vl_encode(
-          x     = jaspGraphsNg::vl_q("iter", title = "Iteration", scale = jaspGraphsNg::vl_scale(zero = FALSE)),
-          y     = jaspGraphsNg::vl_q("value", title = lbl, scale = jaspGraphsNg::vl_scale(zero = FALSE)),
-          color = jaspGraphsNg::vl_n("chain", title = "Chain", legend = jaspGraphsNg::vl_legend(title = "Chain")),
-          tooltip = list(
-            jaspGraphsNg::vl_tooltip("chain:N", title = "Chain"),
-            jaspGraphsNg::vl_tooltip("iter:Q", title = "Iteration"),
-            jaspGraphsNg::vl_tooltip("value:Q", format = ".3f", title = lbl)
-          )
-        ) |>
-        jaspGraphsNg::vl_properties(width = 440L, height = 280L)
     } else if (identical(dtype, "histogram")) {
       jaspGraphsNg::jg_histogram(values = as.numeric(mat), x_label = lbl, width = 420L, height = 280L)
     } else if (identical(dtype, "density")) {
+      lo_all <- min(mat, na.rm = TRUE)
+      hi_all <- max(mat, na.rm = TRUE)
+      pad <- max((hi_all - lo_all) * 0.15, 1e-4)
       parts <- list()
       for (c_idx in seq_len(n_ch)) {
         cv <- mat[, c_idx]
         if (length(cv) >= 2L && stats::sd(cv) > 0) {
-          d <- stats::density(cv, n = 128L)
+          d <- stats::density(cv, from = lo_all - pad, to = hi_all + pad, n = 128L)
           parts[[length(parts) + 1L]] <- data.frame(
             x = as.numeric(d$x),
             density = as.numeric(d$y),
@@ -723,14 +716,14 @@
       ddf <- do.call(rbind, parts)
       col_e <- jaspGraphsNg::vl_n("chain", title = "Chain", legend = jaspGraphsNg::vl_legend(title = "Chain"))
       l_area <- jaspGraphsNg::vl_chart(ddf) |>
-        jaspGraphsNg::vl_mark_area(opacity = 0.25) |>
+        jaspGraphsNg::vl_mark_area(opacity = 0.25, clip = TRUE) |>
         jaspGraphsNg::vl_encode(
           x = jaspGraphsNg::vl_q("x", title = lbl, scale = jaspGraphsNg::vl_scale(zero = FALSE)),
           y = jaspGraphsNg::vl_q("density", title = "Density", stack = NULL),
           color = col_e
         )
       l_line <- jaspGraphsNg::vl_chart(ddf) |>
-        jaspGraphsNg::vl_mark_line(strokeWidth = 1.8) |>
+        jaspGraphsNg::vl_mark_line(strokeWidth = 1.8, clip = TRUE) |>
         jaspGraphsNg::vl_encode(
           x = jaspGraphsNg::vl_q("x", title = lbl, scale = jaspGraphsNg::vl_scale(zero = FALSE)),
           y = jaspGraphsNg::vl_q("density", title = "Density"),
