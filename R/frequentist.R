@@ -16,294 +16,393 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
 .mm_fit_full_mer <- function(df_safe, formula_str, kind, reml, family = NULL, link = NULL) {
   form <- stats::as.formula(formula_str, env = new.env(parent = baseenv()))
   has_uncorr <- grepl("||", formula_str, fixed = TRUE)
-  if (identical(kind, "LMM")) {
+  fit <- if (identical(kind, "LMM")) {
     if (has_uncorr) {
       args <- list(
         formula = form, data = df_safe, REML = isTRUE(reml),
         check_contrasts = FALSE, expand_re = TRUE
       )
-      return(.mm_suppress_known_noise(do.call(afex::lmer_alt, args)))
+      .mm_suppress_known_noise(do.call(afex::lmer_alt, args))
+    } else {
+      .mm_suppress_known_noise(lmerTest::lmer(formula = form, data = df_safe, REML = isTRUE(reml)))
     }
-    return(.mm_suppress_known_noise(lmerTest::lmer(formula = form, data = df_safe, REML = isTRUE(reml))))
+  } else {
+    fam <- .mm_build_r_family(family, link)
+    if (has_uncorr) {
+      args <- list(formula = form, data = df_safe, family = fam, check_contrasts = FALSE, expand_re = TRUE)
+      if (identical(family, "binomial")) args$weights <- df_safe$w
+      .mm_suppress_known_noise(do.call(afex::lmer_alt, args))
+    } else {
+      args <- list(formula = form, data = df_safe, family = fam)
+      if (identical(family, "binomial")) args$weights <- df_safe$w
+      .mm_suppress_known_noise(do.call(lme4::glmer, args))
+    }
   }
-  fam <- .mm_build_r_family(family, link)
-  if (has_uncorr) {
-    args <- list(formula = form, data = df_safe, family = fam, check_contrasts = FALSE, expand_re = TRUE)
-    if (identical(family, "binomial")) args$weights <- df_safe$w
-    return(.mm_suppress_known_noise(do.call(afex::lmer_alt, args)))
+  .mm_strip_mer_env(fit)
+}
+
+.mm_full_mer_fit_step <- jaspNg::jasp_step(cache = "auto") %jasp%
+  function(df_safe, formula_str, kind, fixed_vars_safe, factor_contrast,
+           reml, family = NULL, link = NULL) {
+    jaspNg::jasp_check_cancelled()
+    df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
+    fm <- tryCatch(
+      .mm_fit_full_mer(df_c, formula_str, kind, reml = reml, family = family, link = link),
+      error = function(e) e
+    )
+    if (inherits(fm, "error")) {
+      jaspNg::jasp_validation_error(.mm_friendly_fit_error(conditionMessage(fm)))
+    }
+    .mm_wrap_cas_box(fm)
   }
-  args <- list(formula = form, data = df_safe, family = fam)
-  if (identical(family, "binomial")) args$weights <- df_safe$w
-  .mm_suppress_known_noise(do.call(lme4::glmer, args))
+
+.mm_fit_freq_impl <- function(df_safe, formula_str, kind, fixed_vars_safe, has_fixed_terms,
+                              factor_contrast, type, test_method, intercept_test, bootstrap_samples,
+                              family = NULL, link = NULL, set_seed = FALSE, seed = NULL,
+                              mer_box = NULL) {
+  jaspNg::jasp_check_cancelled()
+  df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
+  form <- stats::as.formula(formula_str, env = new.env(parent = baseenv()))
+
+  is_intercept_ml <- !isTRUE(has_fixed_terms) &&
+    (test_method %in% c("likelihoodRatioTest", "parametricBootstrap"))
+
+  if (identical(kind, "GLMM") && identical(test_method, "parametricBootstrap") && !identical(family, "gaussian")) {
+    jaspNg::jasp_validation_error(sprintf(
+      "Parametric bootstrap is not supported for %s family. Please use a different test method (e.g., likelihood ratio test).",
+      family
+    ))
+  }
+  if (identical(kind, "GLMM") && identical(family, "binomial") && is_intercept_ml) {
+    jaspNg::jasp_validation_error("Mixed-effects models with a fixed intercept only are not supported for aggregated binomial family.")
+  }
+
+  old_afex <- afex::afex_options(
+    type            = 3,
+    set_data_arg    = FALSE,
+    check_contrasts = TRUE,
+    method_mixed    = "S",
+    return_aov      = "afex_aov",
+    es_aov          = "ges",
+    correction_aov  = "GG",
+    factorize       = TRUE,
+    lmer_function   = "lmerTest",
+    emmeans_model   = "multivariate",
+    include_aov     = FALSE
+  )
+  old_opts <- options(lme4.summary.cor.max = 12)
+  on.exit({
+    afex::afex_options(old_afex)
+    options(old_opts)
+  }, add = TRUE)
+
+  method_code <- switch(
+    test_method,
+    satterthwaite       = "S",
+    kenwardRoger        = "KR",
+    likelihoodRatioTest = "LRT",
+    parametricBootstrap = "PB",
+    test_method
+  )
+  test_int <- if (test_method %in% c("likelihoodRatioTest", "parametricBootstrap")) isTRUE(intercept_test) else FALSE
+
+  fit_fn <- function() {
+    if (is_intercept_ml) {
+      fm <- if (!is.null(mer_box)) {
+        mer_box$obj
+      } else {
+        .mm_fit_full_mer(df_c, formula_str, kind, reml = FALSE, family = family, link = link)
+      }
+      return(list(anova_table = data.frame(), full_model = fm, is_intercept_ml = TRUE))
+    }
+    args <- list(
+      formula         = form,
+      data            = df_c,
+      type            = type,
+      method          = method_code,
+      test_intercept  = test_int,
+      args_test       = list(nsim = as.integer(bootstrap_samples)),
+      check_contrasts = FALSE,
+      expand_re       = TRUE
+    )
+    if (identical(kind, "GLMM")) {
+      args$family <- .mm_build_r_family(family, link)
+      if (identical(family, "binomial")) args$weights <- df_c$w
+    }
+    .mm_suppress_known_noise(do.call(afex::mixed, args))
+  }
+
+  model <- tryCatch(
+    {
+      if (identical(test_method, "parametricBootstrap") && isTRUE(set_seed) && !is.null(seed)) {
+        jaspNg::jasp_with_seed(as.integer(seed), fit_fn())
+      } else {
+        fit_fn()
+      }
+    },
+    error = function(e) e
+  )
+  if (inherits(model, "error")) {
+    jaspNg::jasp_validation_error(.mm_friendly_fit_error(conditionMessage(model)))
+  }
+
+  full_model <- if (is.list(model$full_model)) {
+    model$full_model[[length(model$full_model)]]
+  } else {
+    model$full_model
+  }
+
+  # ANOVA table extraction
+  anova_rows <- list()
+  atab <- model$anova_table
+  if (!is.null(atab) && nrow(atab) > 0L) {
+    nice_df <- if (!isTRUE(model$is_intercept_ml)) {
+      tryCatch(afex::nice(model)$df, error = function(e) NULL)
+    } else NULL
+    rn <- rownames(atab)
+    for (i in seq_len(nrow(atab))) {
+      if (test_method %in% c("satterthwaite", "kenwardRoger")) {
+        df_val <- if (!is.null(nice_df)) as.character(nice_df[i]) else {
+          sprintf("%s, %.2f", as.character(atab$`num Df`[i]), as.numeric(atab$`den Df`[i]))
+        }
+        anova_rows[[i]] <- list(
+          effect_raw = rn[i],
+          df_val     = df_val,
+          stat       = as.numeric(atab$`F`[i]),
+          pval       = as.numeric(atab$`Pr(>F)`[i]),
+          pval_boot  = NA_real_
+        )
+      } else {
+        df_col <- if ("Chi Df" %in% colnames(atab)) atab$`Chi Df`[i] else atab$Df[i]
+        anova_rows[[i]] <- list(
+          effect_raw = rn[i],
+          df_val     = as.integer(round(as.numeric(df_col))),
+          stat       = as.numeric(atab$Chisq[i]),
+          pval       = as.numeric(atab$`Pr(>Chisq)`[i]),
+          pval_boot  = if (identical(test_method, "parametricBootstrap")) as.numeric(atab$`Pr(>PB)`[i]) else NA_real_
+        )
+      }
+    }
+  }
+
+  # Fit statistics & sample sizes
+  ll <- stats::logLik(full_model)
+  is_reml <- lme4::isREML(full_model)
+  fit_stats <- list(
+    is_reml       = is_reml,
+    deviance      = if (!is_reml) as.numeric(stats::deviance(full_model, REML = FALSE)) else NA_real_,
+    deviance_reml = if (is_reml)  as.numeric(lme4::REMLcrit(full_model)) else NA_real_,
+    loglik        = as.numeric(ll),
+    df            = as.integer(attr(ll, "df")),
+    aic           = as.numeric(stats::AIC(full_model)),
+    bic           = as.numeric(stats::BIC(full_model)),
+    nobs          = as.integer(nrow(full_model@frame)),
+    ngrps         = vapply(full_model@flist, function(f) as.integer(nlevels(f)), integer(1L))
+  )
+
+  # Fixed effects coefficients
+  fe_mat <- summary(full_model)$coefficients
+  fe_coef <- list(
+    rownames = rownames(fe_mat),
+    colnames = colnames(fe_mat),
+    mat      = unname(as.matrix(fe_mat))
+  )
+
+  # Variance/Correlation components
+  vc_raw <- lme4::VarCorr(full_model)
+  var_corr <- lapply(seq_along(vc_raw), function(gi) {
+    tv <- vc_raw[[gi]]
+    list(
+      group  = names(vc_raw)[gi],
+      stddev = attr(tv, "stddev"),
+      corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
+    )
+  })
+  res_sigma <- tryCatch(as.numeric(stats::sigma(full_model)), error = function(e) NA_real_)
+
+  # Random effects estimates
+  re_raw <- lme4::ranef(full_model)
+  ranef_list <- lapply(seq_along(re_raw), function(gi) {
+    list(group = names(re_raw)[gi], df = as.data.frame(re_raw[[gi]]))
+  })
+
+  # Convergence / singularity diagnostics
+  is_sing <- lme4::isSingular(full_model)
+  conv_msgs <- full_model@optinfo$conv$lme4$messages
+
+  list(
+    anova_rows    = anova_rows,
+    fit_stats     = fit_stats,
+    fe_coef       = fe_coef,
+    var_corr      = var_corr,
+    res_sigma     = res_sigma,
+    ranef_list    = ranef_list,
+    is_singular   = is_sing,
+    conv_messages = conv_msgs
+  )
 }
 
 .mm_fit_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(df_safe, formula_str, kind, fixed_vars_safe, has_fixed_terms,
            factor_contrast, type, test_method, intercept_test, bootstrap_samples,
-           family = NULL, link = NULL, set_seed = FALSE, seed = 1L) {
-    jaspNg::jasp_check_cancelled()
-    df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
-    form <- stats::as.formula(formula_str, env = new.env(parent = baseenv()))
-
-    is_intercept_ml <- !isTRUE(has_fixed_terms) &&
-      (test_method %in% c("likelihoodRatioTest", "parametricBootstrap"))
-
-    if (identical(kind, "GLMM") && identical(test_method, "parametricBootstrap") && !identical(family, "gaussian")) {
-      jaspNg::jasp_validation_error(sprintf(
-        "Parametric bootstrap is not supported for %s family. Please use a different test method (e.g., likelihood ratio test).",
-        family
-      ))
-    }
-    if (identical(kind, "GLMM") && identical(family, "binomial") && is_intercept_ml) {
-      jaspNg::jasp_validation_error("Mixed-effects models with a fixed intercept only are not supported for aggregated binomial family.")
-    }
-
-    old_afex <- afex::afex_options(
-      type            = 3,
-      set_data_arg    = FALSE,
-      check_contrasts = TRUE,
-      method_mixed    = "S",
-      return_aov      = "afex_aov",
-      es_aov          = "ges",
-      correction_aov  = "GG",
-      factorize       = TRUE,
-      lmer_function   = "lmerTest",
-      emmeans_model   = "multivariate",
-      include_aov     = FALSE
-    )
-    old_opts <- options(lme4.summary.cor.max = 12)
-    on.exit({
-      afex::afex_options(old_afex)
-      options(old_opts)
-    }, add = TRUE)
-
-    method_code <- switch(
-      test_method,
-      satterthwaite       = "S",
-      kenwardRoger        = "KR",
-      likelihoodRatioTest = "LRT",
-      parametricBootstrap = "PB",
-      test_method
-    )
-    test_int <- if (test_method %in% c("likelihoodRatioTest", "parametricBootstrap")) isTRUE(intercept_test) else FALSE
-
-    fit_fn <- function() {
-      if (is_intercept_ml) {
-        fm <- .mm_fit_full_mer(df_c, formula_str, kind, reml = FALSE, family = family, link = link)
-        return(list(anova_table = data.frame(), full_model = fm, is_intercept_ml = TRUE))
-      }
-      args <- list(
-        formula         = form,
-        data            = df_c,
-        type            = type,
-        method          = method_code,
-        test_intercept  = test_int,
-        args_test       = list(nsim = as.integer(bootstrap_samples)),
-        check_contrasts = FALSE,
-        expand_re       = TRUE
-      )
-      if (identical(kind, "GLMM")) {
-        args$family <- .mm_build_r_family(family, link)
-        if (identical(family, "binomial")) args$weights <- df_c$w
-      }
-      .mm_suppress_known_noise(do.call(afex::mixed, args))
-    }
-
-    model <- tryCatch(
-      {
-        if (identical(test_method, "parametricBootstrap") && isTRUE(set_seed)) {
-          jaspNg::jasp_with_seed(as.integer(seed), fit_fn())
-        } else {
-          fit_fn()
-        }
-      },
-      error = function(e) e
-    )
-    if (inherits(model, "error")) {
-      jaspNg::jasp_validation_error(.mm_friendly_fit_error(conditionMessage(model)))
-    }
-
-    full_model <- if (is.list(model$full_model)) {
-      model$full_model[[length(model$full_model)]]
-    } else {
-      model$full_model
-    }
-
-    # ANOVA table extraction
-    anova_rows <- list()
-    atab <- model$anova_table
-    if (!is.null(atab) && nrow(atab) > 0L) {
-      nice_df <- if (!isTRUE(model$is_intercept_ml)) {
-        tryCatch(afex::nice(model)$df, error = function(e) NULL)
-      } else NULL
-      rn <- rownames(atab)
-      for (i in seq_len(nrow(atab))) {
-        if (test_method %in% c("satterthwaite", "kenwardRoger")) {
-          df_val <- if (!is.null(nice_df)) as.character(nice_df[i]) else {
-            sprintf("%s, %.2f", as.character(atab$`num Df`[i]), as.numeric(atab$`den Df`[i]))
-          }
-          anova_rows[[i]] <- list(
-            effect_raw = rn[i],
-            df_val     = df_val,
-            stat       = as.numeric(atab$`F`[i]),
-            pval       = as.numeric(atab$`Pr(>F)`[i]),
-            pval_boot  = NA_real_
-          )
-        } else {
-          df_col <- if ("Chi Df" %in% colnames(atab)) atab$`Chi Df`[i] else atab$Df[i]
-          anova_rows[[i]] <- list(
-            effect_raw = rn[i],
-            df_val     = as.integer(round(as.numeric(df_col))),
-            stat       = as.numeric(atab$Chisq[i]),
-            pval       = as.numeric(atab$`Pr(>Chisq)`[i]),
-            pval_boot  = if (identical(test_method, "parametricBootstrap")) as.numeric(atab$`Pr(>PB)`[i]) else NA_real_
-          )
-        }
-      }
-    }
-
-    # Fit statistics & sample sizes
-    ll <- stats::logLik(full_model)
-    is_reml <- lme4::isREML(full_model)
-    fit_stats <- list(
-      is_reml       = is_reml,
-      deviance      = if (!is_reml) as.numeric(stats::deviance(full_model, REML = FALSE)) else NA_real_,
-      deviance_reml = if (is_reml)  as.numeric(lme4::REMLcrit(full_model)) else NA_real_,
-      loglik        = as.numeric(ll),
-      df            = as.integer(attr(ll, "df")),
-      aic           = as.numeric(stats::AIC(full_model)),
-      bic           = as.numeric(stats::BIC(full_model)),
-      nobs          = as.integer(nrow(full_model@frame)),
-      ngrps         = vapply(full_model@flist, function(f) as.integer(nlevels(f)), integer(1L))
-    )
-
-    # Fixed effects coefficients
-    fe_mat <- summary(full_model)$coefficients
-    fe_coef <- list(
-      rownames = rownames(fe_mat),
-      colnames = colnames(fe_mat),
-      mat      = unname(as.matrix(fe_mat))
-    )
-
-    # Variance/Correlation components
-    vc_raw <- lme4::VarCorr(full_model)
-    var_corr <- lapply(seq_along(vc_raw), function(gi) {
-      tv <- vc_raw[[gi]]
-      list(
-        group  = names(vc_raw)[gi],
-        stddev = attr(tv, "stddev"),
-        corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
-      )
-    })
-    res_sigma <- tryCatch(as.numeric(stats::sigma(full_model)), error = function(e) NA_real_)
-
-    # Random effects estimates
-    re_raw <- lme4::ranef(full_model)
-    ranef_list <- lapply(seq_along(re_raw), function(gi) {
-      list(group = names(re_raw)[gi], df = as.data.frame(re_raw[[gi]]))
-    })
-
-    # Convergence / singularity diagnostics
-    is_sing <- lme4::isSingular(full_model)
-    conv_msgs <- full_model@optinfo$conv$lme4$messages
-
-    list(
-      anova_rows    = anova_rows,
-      fit_stats     = fit_stats,
-      fe_coef       = fe_coef,
-      var_corr      = var_corr,
-      res_sigma     = res_sigma,
-      ranef_list    = ranef_list,
-      is_singular   = is_sing,
-      conv_messages = conv_msgs
+           family = NULL, link = NULL, mer_box = NULL) {
+    .mm_fit_freq_impl(
+      df_safe           = df_safe,
+      formula_str       = formula_str,
+      kind              = kind,
+      fixed_vars_safe   = fixed_vars_safe,
+      has_fixed_terms   = has_fixed_terms,
+      factor_contrast   = factor_contrast,
+      type              = type,
+      test_method       = test_method,
+      intercept_test    = intercept_test,
+      bootstrap_samples = bootstrap_samples,
+      family            = family,
+      link              = link,
+      set_seed          = FALSE,
+      seed              = NULL,
+      mer_box           = mer_box
     )
   }
 
-.mm_emm_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
-  function(df_safe, formula_str, kind, fixed_vars_safe, factor_contrast,
-           test_method, family, link, is_num_safe,
-           vars_safe, sd_mult, ci_level, df_method, force_df,
-           use_response, do_comp, comp_null, contrasts_list, p_adj) {
-    jaspNg::jasp_check_cancelled()
-    df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
-    reml <- identical(kind, "LMM") && (test_method %in% c("satterthwaite", "kenwardRoger"))
-    fm <- .mm_fit_full_mer(df_c, formula_str, kind, reml = reml, family = family, link = link)
-    .mm_compute_emm_from_model(
-      model_obj      = fm,
-      df_safe        = df_c,
-      is_num_safe    = is_num_safe,
-      vars_safe      = vars_safe,
-      sd_mult        = sd_mult,
-      ci_level       = ci_level,
-      is_freq        = TRUE,
-      is_glm         = identical(kind, "GLMM"),
-      df_method      = df_method,
-      force_df       = force_df,
-      use_response   = use_response,
-      do_comp        = do_comp,
-      comp_null      = comp_null,
-      contrasts_list = contrasts_list,
-      p_adj          = p_adj
+.mm_fit_freq_pb_step <- jaspNg::jasp_step(cache = "always") %jasp%
+  function(df_safe, formula_str, kind, fixed_vars_safe, has_fixed_terms,
+           factor_contrast, type, test_method, intercept_test, bootstrap_samples,
+           family = NULL, link = NULL, seed = 1L, mer_box = NULL) {
+    .mm_fit_freq_impl(
+      df_safe           = df_safe,
+      formula_str       = formula_str,
+      kind              = kind,
+      fixed_vars_safe   = fixed_vars_safe,
+      has_fixed_terms   = has_fixed_terms,
+      factor_contrast   = factor_contrast,
+      type              = type,
+      test_method       = test_method,
+      intercept_test    = intercept_test,
+      bootstrap_samples = bootstrap_samples,
+      family            = family,
+      link              = link,
+      set_seed          = TRUE,
+      seed              = seed,
+      mer_box           = mer_box
     )
   }
 
-.mm_trends_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
-  function(df_safe, formula_str, kind, fixed_vars_safe, factor_contrast,
-           test_method, family, link, is_num_safe,
-           trend_var_safe, vars_safe, sd_mult, ci_level, df_method, force_df,
-           do_comp, comp_null, contrasts_list, p_adj) {
+.mm_emm_freq_grid_step <- jaspNg::jasp_step(cache = "auto") %jasp%
+  function(mer_box, vars_safe, at_list, is_glm, df_method, force_df, use_response) {
+    jaspNg::jasp_check_cancelled()
+    emm <- .mm_build_emm_grid(
+      model_obj    = mer_box$obj,
+      vars_safe    = vars_safe,
+      at_list      = at_list,
+      is_freq      = TRUE,
+      is_glm       = is_glm,
+      df_method    = df_method,
+      force_df     = force_df,
+      use_response = use_response
+    )
+    .mm_wrap_cas_box(emm)
+  }
+
+.mm_trends_freq_grid_step <- jaspNg::jasp_step(cache = "auto") %jasp%
+  function(mer_box, df_safe, fixed_vars_safe, factor_contrast,
+           trend_var_safe, vars_safe, at_list, is_glm, df_method, force_df) {
     jaspNg::jasp_check_cancelled()
     df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
-    reml <- identical(kind, "LMM") && (test_method %in% c("satterthwaite", "kenwardRoger"))
-    fm <- .mm_fit_full_mer(df_c, formula_str, kind, reml = reml, family = family, link = link)
-    .mm_compute_trends_from_model(
-      model_obj      = fm,
+    emt <- .mm_build_trends_grid(
+      model_obj      = mer_box$obj,
       df_safe        = df_c,
-      is_num_safe    = is_num_safe,
       trend_var_safe = trend_var_safe,
       vars_safe      = vars_safe,
-      sd_mult        = sd_mult,
-      ci_level       = ci_level,
+      at_list        = at_list,
       is_freq        = TRUE,
-      is_glm         = identical(kind, "GLMM"),
+      is_glm         = is_glm,
       df_method      = df_method,
-      force_df       = force_df,
-      do_comp        = do_comp,
-      comp_null      = comp_null,
-      contrasts_list = contrasts_list,
-      p_adj          = p_adj
+      force_df       = force_df
+    )
+    .mm_wrap_cas_box(emt)
+  }
+
+.mm_grid_test_step <- jaspNg::jasp_step(cache = "auto") %jasp%
+  function(grid_box, comp_null) {
+    jaspNg::jasp_check_cancelled()
+    .mm_test_emm_grid(grid_box$obj, comp_null)
+  }
+
+.mm_single_contrast_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
+  function(grid_box, cname, cweights, is_glm, use_response, is_trends) {
+    jaspNg::jasp_check_cancelled()
+    cn <- stats::setNames(list(as.numeric(cweights)), cname)
+    .mm_contrast_raw_freq(
+      grid         = grid_box$obj,
+      contrs_named = cn,
+      is_glm       = is_glm,
+      use_response = use_response,
+      p_adj        = "none",
+      is_trends    = is_trends
     )
   }
 
-.mm_plot_emm_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
-  function(df_safe, formula_str, kind, fixed_vars_safe, factor_contrast,
-           test_method, family, link, is_num_safe,
-           vars_safe, ci_level) {
+.mm_multi_contrast_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
+  function(grid_box, valid_contrs, is_glm, use_response, p_adj, is_trends) {
     jaspNg::jasp_check_cancelled()
-    df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
-    reml <- identical(kind, "LMM") && (test_method %in% c("satterthwaite", "kenwardRoger"))
-    fm <- .mm_fit_full_mer(df_c, formula_str, kind, reml = reml, family = family, link = link)
-    plot_df_method <- if (identical(kind, "LMM") && test_method %in% c("satterthwaite", "kenwardRoger")) {
-      test_method
-    } else {
-      "asymptotic"
-    }
-    res <- .mm_compute_emm_from_model(
-      model_obj      = fm,
-      df_safe        = df_c,
-      is_num_safe    = is_num_safe,
-      vars_safe      = vars_safe,
-      sd_mult        = 1.0,
-      ci_level       = ci_level,
-      is_freq        = TRUE,
-      is_glm         = identical(kind, "GLMM"),
-      df_method      = plot_df_method,
-      force_df       = FALSE,
-      use_response   = identical(kind, "GLMM"),
-      do_comp        = FALSE
+    .mm_contrast_raw_freq(
+      grid         = grid_box$obj,
+      contrs_named = valid_contrs,
+      is_glm       = is_glm,
+      use_response = use_response,
+      p_adj        = p_adj,
+      is_trends    = is_trends
     )
-    res$emm_df
   }
+
+.mm_compute_freq_contrasts <- function(grid_box, valid_contrs, ci_level, p_adj,
+                                       is_glm, use_response, is_trends) {
+  if (length(valid_contrs) == 0L) {
+    return(list(contrast_df = NULL, contrast_est_name = "estimate", contrast_stat_is_t = FALSE))
+  }
+  if (p_adj %in% c("none", "holm", "bonferroni", "hommel")) {
+    est_name <- "estimate"
+    stat_is_t <- FALSE
+    raw_rows <- list()
+    for (nm in names(valid_contrs)) {
+      cres <- .mm_single_contrast_freq_step(
+        grid_box     = grid_box,
+        cname        = nm,
+        cweights     = as.numeric(valid_contrs[[nm]]),
+        is_glm       = is_glm,
+        use_response = use_response,
+        is_trends    = is_trends
+      )
+      if (!is.null(cres)) {
+        est_name <- cres$est_name
+        stat_is_t <- cres$stat_is_t
+        raw_rows[[length(raw_rows) + 1L]] <- cres$raw_df
+      }
+    }
+    if (length(raw_rows) == 0L) {
+      return(list(contrast_df = NULL, contrast_est_name = est_name, contrast_stat_is_t = stat_is_t))
+    }
+    raw_df <- do.call(rbind, raw_rows)
+    cdf <- .mm_finalize_contrast_freq_df(raw_df, ci_level = ci_level, p_adj = p_adj)
+    return(list(contrast_df = cdf, contrast_est_name = est_name, contrast_stat_is_t = stat_is_t))
+  }
+
+  # Covariance-dependent multiplicity adjustments (mvt, scheffe, tukey)
+  cres <- .mm_multi_contrast_freq_step(
+    grid_box     = grid_box,
+    valid_contrs = valid_contrs,
+    is_glm       = is_glm,
+    use_response = use_response,
+    p_adj        = p_adj,
+    is_trends    = is_trends
+  )
+  if (is.null(cres)) {
+    return(list(contrast_df = NULL, contrast_est_name = "estimate", contrast_stat_is_t = FALSE))
+  }
+  cdf <- .mm_finalize_contrast_freq_df(cres$raw_df, ci_level = ci_level, p_adj = NULL)
+  list(contrast_df = cdf, contrast_est_name = cres$est_name, contrast_stat_is_t = cres$stat_is_t)
+}
 
 .run_frequentist_mm <- function(data, opts, kind = c("LMM", "GLMM")) {
   kind <- match.arg(kind)
@@ -321,23 +420,127 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     return(report)
   }
 
+  has_fixed_terms <- length(prep$fixed_terms_safe) > 0L
+  is_pb <- identical(opts$test_method, "parametricBootstrap")
+  is_lrt_or_pb <- opts$test_method %in% c("likelihoodRatioTest", "parametricBootstrap")
+  is_intercept_ml <- !has_fixed_terms && is_lrt_or_pb
+
+  if (is_glm && is_pb && !identical(opts$family, "gaussian")) {
+    jaspNg::jasp_validation_error(sprintf(
+      "Parametric bootstrap is not supported for %s family. Please use a different test method (e.g., likelihood ratio test).",
+      opts$family
+    ))
+  }
+  if (is_glm && identical(opts$family, "binomial") && is_intercept_ml) {
+    jaspNg::jasp_validation_error("Mixed-effects models with a fixed intercept only are not supported for aggregated binomial family.")
+  }
+
+  # Pre-determine whether any consumer needs the shared full merMod fit step
+  x_orig <- .mm_parse_var_list(opts$plot_horizontal_axis)
+  plot_vars_safe <- character(0)
+  need_plot_emm <- FALSE
+  if (length(x_orig) > 0L) {
+    t_orig <- .mm_parse_var_list(opts$plot_separate_lines)
+    p_orig <- .mm_parse_var_list(opts$plot_separate_plots)
+    plot_vars_safe <- unique(unname(prep$orig_to_safe[c(x_orig, t_orig, p_orig)]))
+    plot_vars_safe <- plot_vars_safe[!is.na(plot_vars_safe)]
+    has_cont_plot <- any(vapply(plot_vars_safe, function(v) isTRUE(prep$is_num_safe[[v]]), logical(1L)))
+    need_plot_emm <- (opts$plot_ci_type %in% c("model", "none")) && length(plot_vars_safe) > 0L && !has_cont_plot
+  }
+  mm_orig <- .mm_parse_var_list(opts$marginal_means_terms)
+  mm_safe <- unname(prep$orig_to_safe[mm_orig[mm_orig %in% names(prep$orig_to_safe)]])
+  tr_v_orig <- .mm_parse_single_var(opts$trends_trend_variable)
+  tr_m_orig <- .mm_parse_var_list(opts$trends_variables)
+  tr_v_safe <- if (nzchar(tr_v_orig) && tr_v_orig %in% names(prep$orig_to_safe)) prep$orig_to_safe[[tr_v_orig]] else ""
+  tr_m_safe <- unname(prep$orig_to_safe[tr_m_orig[tr_m_orig %in% names(prep$orig_to_safe)]])
+  need_emm <- length(mm_safe) > 0L
+  need_trends <- nzchar(tr_v_safe) && length(tr_m_safe) > 0L
+
+  reml_full <- identical(kind, "LMM") && (opts$test_method %in% c("satterthwaite", "kenwardRoger"))
+  fam_arg <- if (is_glm) opts$family else NULL
+  lnk_arg <- if (is_glm) opts$link else NULL
+
+  mer_box <- NULL
+  get_mer_box <- function() {
+    if (is.null(mer_box)) {
+      mer_box <<- tryCatch(
+        .mm_full_mer_fit_step(
+          df_safe         = prep$df_safe,
+          formula_str     = prep$formula_str,
+          kind            = kind,
+          fixed_vars_safe = prep$fixed_vars_safe,
+          factor_contrast = opts$factor_contrast,
+          reml            = reml_full,
+          family          = fam_arg,
+          link            = lnk_arg
+        ),
+        jasp_validation_error = function(e) {
+          jaspNg::jasp_validation_error(.mm_decode_safe_aliases(conditionMessage(e), prep$safe_to_display))
+        }
+      )
+    }
+    mer_box
+  }
+
+  mer_box_for_fit <- if (is_intercept_ml) get_mer_box() else NULL
+  eff_intercept_test <- if (is_lrt_or_pb) opts$intercept_test else FALSE
+  eff_boot_samples <- if (is_pb) opts$bootstrap_samples else 0L
+
   fit <- tryCatch(
-    .mm_fit_freq_step(
-      df_safe           = prep$df_safe,
-      formula_str       = prep$formula_str,
-      kind              = kind,
-      fixed_vars_safe   = prep$fixed_vars_safe,
-      has_fixed_terms   = length(prep$fixed_terms_safe) > 0L,
-      factor_contrast   = opts$factor_contrast,
-      type              = opts$type,
-      test_method       = opts$test_method,
-      intercept_test    = opts$intercept_test,
-      bootstrap_samples = opts$bootstrap_samples,
-      family            = if (is_glm) opts$family else NULL,
-      link              = if (is_glm) opts$link else NULL,
-      set_seed          = if (identical(opts$test_method, "parametricBootstrap")) opts$set_seed else FALSE,
-      seed              = if (identical(opts$test_method, "parametricBootstrap")) opts$seed else 1L
-    ),
+    {
+      if (is_pb && isTRUE(opts$set_seed)) {
+        .mm_fit_freq_pb_step(
+          df_safe           = prep$df_safe,
+          formula_str       = prep$formula_str,
+          kind              = kind,
+          fixed_vars_safe   = prep$fixed_vars_safe,
+          has_fixed_terms   = has_fixed_terms,
+          factor_contrast   = opts$factor_contrast,
+          type              = opts$type,
+          test_method       = opts$test_method,
+          intercept_test    = eff_intercept_test,
+          bootstrap_samples = eff_boot_samples,
+          family            = fam_arg,
+          link              = lnk_arg,
+          seed              = as.integer(opts$seed),
+          mer_box           = mer_box_for_fit
+        )
+      } else if (is_pb) {
+        .mm_fit_freq_impl(
+          df_safe           = prep$df_safe,
+          formula_str       = prep$formula_str,
+          kind              = kind,
+          fixed_vars_safe   = prep$fixed_vars_safe,
+          has_fixed_terms   = has_fixed_terms,
+          factor_contrast   = opts$factor_contrast,
+          type              = opts$type,
+          test_method       = opts$test_method,
+          intercept_test    = eff_intercept_test,
+          bootstrap_samples = eff_boot_samples,
+          family            = fam_arg,
+          link              = lnk_arg,
+          set_seed          = FALSE,
+          seed              = NULL,
+          mer_box           = mer_box_for_fit
+        )
+      } else {
+        .mm_fit_freq_step(
+          df_safe           = prep$df_safe,
+          formula_str       = prep$formula_str,
+          kind              = kind,
+          fixed_vars_safe   = prep$fixed_vars_safe,
+          has_fixed_terms   = has_fixed_terms,
+          factor_contrast   = opts$factor_contrast,
+          type              = opts$type,
+          test_method       = opts$test_method,
+          intercept_test    = eff_intercept_test,
+          bootstrap_samples = eff_boot_samples,
+          family            = fam_arg,
+          link              = lnk_arg,
+          mer_box           = mer_box_for_fit
+        )
+      }
+    },
     jasp_validation_error = function(e) {
       jaspNg::jasp_validation_error(.mm_decode_safe_aliases(conditionMessage(e), prep$safe_to_display))
     }
@@ -530,29 +733,36 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   # 6. Effects Plots
-  x_orig <- .mm_parse_var_list(opts$plot_horizontal_axis)
   if (length(x_orig) > 0L) {
-    t_orig <- .mm_parse_var_list(opts$plot_separate_lines)
-    p_orig <- .mm_parse_var_list(opts$plot_separate_plots)
-    plot_vars_safe <- unique(unname(prep$orig_to_safe[c(x_orig, t_orig, p_orig)]))
-    plot_vars_safe <- plot_vars_safe[!is.na(plot_vars_safe)]
     model_emm_df <- NULL
-    has_cont_plot <- any(vapply(plot_vars_safe, function(v) isTRUE(prep$is_num_safe[[v]]), logical(1L)))
-    if ((opts$plot_ci_type %in% c("model", "none")) && length(plot_vars_safe) > 0L && !has_cont_plot) {
+    if (isTRUE(need_plot_emm)) {
+      plot_df_method <- if (identical(kind, "LMM") && opts$test_method %in% c("satterthwaite", "kenwardRoger")) {
+        opts$test_method
+      } else {
+        "asymptotic"
+      }
       model_emm_df <- tryCatch(
-        .mm_plot_emm_freq_step(
-          df_safe         = prep$df_safe,
-          formula_str     = prep$formula_str,
-          kind            = kind,
-          fixed_vars_safe = prep$fixed_vars_safe,
-          factor_contrast = opts$factor_contrast,
-          test_method     = opts$test_method,
-          family          = if (is_glm) opts$family else NULL,
-          link            = if (is_glm) opts$link else NULL,
-          is_num_safe     = prep$is_num_safe,
-          vars_safe       = plot_vars_safe,
-          ci_level        = opts$plot_ci_level
-        ),
+        {
+          mb <- get_mer_box()
+          gb <- .mm_emm_freq_grid_step(
+            mer_box      = mb,
+            vars_safe    = plot_vars_safe,
+            at_list      = list(),
+            is_glm       = is_glm,
+            df_method    = plot_df_method,
+            force_df     = FALSE,
+            use_response = is_glm
+          )
+          .mm_summarize_emm_grid(
+            emm         = gb$obj,
+            vars_safe   = plot_vars_safe,
+            is_num_safe = prep$is_num_safe,
+            ci_level    = opts$plot_ci_level,
+            is_freq     = TRUE,
+            is_glm      = is_glm,
+            df_method   = plot_df_method
+          )$emm_df
+        },
         error = function(e) NULL
       )
     }
@@ -560,62 +770,103 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   # 7. Estimated Marginal Means & Custom Contrasts
-  mm_orig <- .mm_parse_var_list(opts$marginal_means_terms)
-  mm_safe <- unname(prep$orig_to_safe[mm_orig[mm_orig %in% names(prep$orig_to_safe)]])
-  if (length(mm_safe) > 0L) {
-    contrs <- if (isTRUE(opts$marginal_means_contrast)) .mm_parse_custom_contrasts(opts$contrasts) else list()
-    emm_res <- .mm_emm_freq_step(
-      df_safe         = prep$df_safe,
-      formula_str     = prep$formula_str,
-      kind            = kind,
-      fixed_vars_safe = prep$fixed_vars_safe,
-      factor_contrast = opts$factor_contrast,
-      test_method     = opts$test_method,
-      family          = if (is_glm) opts$family else NULL,
-      link            = if (is_glm) opts$link else NULL,
-      is_num_safe     = prep$is_num_safe,
-      vars_safe       = mm_safe,
-      sd_mult         = opts$marginal_means_sd,
-      ci_level        = opts$marginal_means_ci_level,
-      df_method       = if (!is_glm) opts$marginal_means_df else "asymptotic",
-      force_df        = if (!is_glm) opts$marginal_means_df_estimated else FALSE,
-      use_response    = if (is_glm) opts$marginal_means_response else TRUE,
-      do_comp         = opts$marginal_means_comparison,
-      comp_null       = opts$marginal_means_comparison_with,
-      contrasts_list  = contrs,
-      p_adj           = opts$marginal_means_p_adjustment
+  if (isTRUE(need_emm)) {
+    mb <- get_mer_box()
+    emm_df_method <- if (!is_glm) opts$marginal_means_df else "asymptotic"
+    emm_force_df  <- if (!is_glm) isTRUE(opts$marginal_means_df_estimated) else FALSE
+    emm_use_resp  <- if (is_glm) isTRUE(opts$marginal_means_response) else TRUE
+    emm_at        <- .mm_compute_at_list(prep$df_safe, prep$is_num_safe, mm_safe, opts$marginal_means_sd)
+
+    emm_grid_box <- .mm_emm_freq_grid_step(
+      mer_box      = mb,
+      vars_safe    = mm_safe,
+      at_list      = emm_at,
+      is_glm       = is_glm,
+      df_method    = emm_df_method,
+      force_df     = emm_force_df,
+      use_response = emm_use_resp
     )
+    emm_res <- .mm_summarize_emm_grid(
+      emm         = emm_grid_box$obj,
+      vars_safe   = mm_safe,
+      is_num_safe = prep$is_num_safe,
+      ci_level    = opts$marginal_means_ci_level,
+      is_freq     = TRUE,
+      is_glm      = is_glm,
+      df_method   = emm_df_method
+    )
+    emm_res$test_df <- NULL
+    emm_res$stat_is_t <- FALSE
+    if (isTRUE(opts$marginal_means_comparison)) {
+      tres <- .mm_grid_test_step(emm_grid_box, comp_null = opts$marginal_means_comparison_with)
+      emm_res$test_df <- tres$test_df
+      emm_res$stat_is_t <- tres$stat_is_t
+    }
+    contrs <- if (isTRUE(opts$marginal_means_contrast)) .mm_parse_custom_contrasts(opts$contrasts) else list()
+    valid_contrs <- Filter(function(w) length(w) == nrow(emm_res$emm_df), contrs)
+    cres <- .mm_compute_freq_contrasts(
+      grid_box     = emm_grid_box,
+      valid_contrs = valid_contrs,
+      ci_level     = opts$marginal_means_ci_level,
+      p_adj        = opts$marginal_means_p_adjustment,
+      is_glm       = is_glm,
+      use_response = emm_use_resp,
+      is_trends    = FALSE
+    )
+    emm_res$contrast_df <- cres$contrast_df
+    emm_res$contrast_est_name <- cres$contrast_est_name
+    emm_res$contrast_stat_is_t <- cres$contrast_stat_is_t
     .mm_emit_emm_tables(report, emm_res, prep, opts, is_freq = TRUE, is_glm = is_glm)
   }
 
   # 8. Estimated Trends & Custom Contrasts
-  tr_v_orig <- .mm_parse_single_var(opts$trends_trend_variable)
-  tr_m_orig <- .mm_parse_var_list(opts$trends_variables)
-  tr_v_safe <- if (nzchar(tr_v_orig) && tr_v_orig %in% names(prep$orig_to_safe)) prep$orig_to_safe[[tr_v_orig]] else ""
-  tr_m_safe <- unname(prep$orig_to_safe[tr_m_orig[tr_m_orig %in% names(prep$orig_to_safe)]])
-  if (nzchar(tr_v_safe) && length(tr_m_safe) > 0L) {
-    t_contrs <- if (isTRUE(opts$trends_contrast)) .mm_parse_custom_contrasts(opts$trends_contrasts) else list()
-    tr_res <- .mm_trends_freq_step(
+  if (isTRUE(need_trends)) {
+    mb <- get_mer_box()
+    tr_df_method <- if (!is_glm) opts$trends_df else "asymptotic"
+    tr_force_df  <- if (!is_glm) isTRUE(opts$trends_df_estimated) else FALSE
+    tr_at        <- .mm_compute_at_list(prep$df_safe, prep$is_num_safe, tr_m_safe, opts$trends_sd)
+
+    tr_grid_box <- .mm_trends_freq_grid_step(
+      mer_box         = mb,
       df_safe         = prep$df_safe,
-      formula_str     = prep$formula_str,
-      kind            = kind,
       fixed_vars_safe = prep$fixed_vars_safe,
       factor_contrast = opts$factor_contrast,
-      test_method     = opts$test_method,
-      family          = if (is_glm) opts$family else NULL,
-      link            = if (is_glm) opts$link else NULL,
-      is_num_safe     = prep$is_num_safe,
       trend_var_safe  = tr_v_safe,
       vars_safe       = tr_m_safe,
-      sd_mult         = opts$trends_sd,
-      ci_level        = opts$trends_ci_level,
-      df_method       = if (!is_glm) opts$trends_df else "asymptotic",
-      force_df        = if (!is_glm) opts$trends_df_estimated else FALSE,
-      do_comp         = opts$trends_comparison,
-      comp_null       = opts$trends_comparison_with,
-      contrasts_list  = t_contrs,
-      p_adj           = opts$trends_p_adjustment
+      at_list         = tr_at,
+      is_glm          = is_glm,
+      df_method       = tr_df_method,
+      force_df        = tr_force_df
     )
+    tr_res <- .mm_summarize_trends_grid(
+      emt            = tr_grid_box$obj,
+      trend_var_safe = tr_v_safe,
+      is_num_safe    = prep$is_num_safe,
+      ci_level       = opts$trends_ci_level,
+      is_freq        = TRUE,
+      is_glm         = is_glm,
+      df_method      = tr_df_method
+    )
+    tr_res$test_df <- NULL
+    tr_res$stat_is_t <- FALSE
+    if (isTRUE(opts$trends_comparison)) {
+      tres <- .mm_grid_test_step(tr_grid_box, comp_null = opts$trends_comparison_with)
+      tr_res$test_df <- tres$test_df
+      tr_res$stat_is_t <- tres$stat_is_t
+    }
+    t_contrs <- if (isTRUE(opts$trends_contrast)) .mm_parse_custom_contrasts(opts$trends_contrasts) else list()
+    valid_t_contrs <- Filter(function(w) length(w) == nrow(tr_res$tr_df), t_contrs)
+    tcres <- .mm_compute_freq_contrasts(
+      grid_box     = tr_grid_box,
+      valid_contrs = valid_t_contrs,
+      ci_level     = opts$trends_ci_level,
+      p_adj        = opts$trends_p_adjustment,
+      is_glm       = is_glm,
+      use_response = FALSE,
+      is_trends    = TRUE
+    )
+    tr_res$contrast_df <- tcres$contrast_df
+    tr_res$contrast_stat_is_t <- tcres$contrast_stat_is_t
     .mm_emit_trends_tables(report, tr_res, prep, opts, is_freq = TRUE, is_glm = is_glm)
   }
 

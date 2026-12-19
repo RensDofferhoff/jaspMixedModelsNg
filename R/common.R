@@ -1354,14 +1354,45 @@
   }
 }
 
+# ---- Shared CAS Box & Formula-Env Hygiene for merMod / emmGrid ----
+
+.mm_wrap_cas_box <- function(obj) {
+  structure(list(obj = obj), class = "jasp_mm_mer_box")
+}
+
+#' @export
+jasp_cas_encode.jasp_mm_mer_box <- function(x) {
+  # JCAS1 + .TAG_R_QS2_ZSTD (11L): lme4 merMod objects carry Rcpp @resp/@pp Ptr
+  # externalptrs (and emmGrid Satterthwaite/KR objects hold merMod in @dfargs$object)
+  # that qs2 serializes safely as nil pointers and lme4 rebuilds lazily on use.
+  c(charToRaw("JCAS1"), as.raw(11L), qs2::qs_serialize(x, compress_level = 3L))
+}
+
+.mm_strip_mer_env <- function(fm) {
+  if (!isS4(fm)) return(jaspNg::jasp_strip_model_env(fm))
+  if ("call" %in% methods::slotNames(fm) && is.call(fm@call) && !is.null(fm@call$formula)) {
+    if (inherits(fm@call$formula, "formula")) {
+      environment(fm@call$formula) <- baseenv()
+    }
+  }
+  if ("frame" %in% methods::slotNames(fm) && is.data.frame(fm@frame)) {
+    mt <- attr(fm@frame, "terms")
+    if (!is.null(mt) && inherits(mt, "terms")) {
+      attr(mt, ".Environment") <- baseenv()
+      attr(fm@frame, "terms") <- mt
+    }
+    mf <- attr(fm@frame, "formula")
+    if (!is.null(mf) && inherits(mf, "formula")) {
+      environment(mf) <- baseenv()
+      attr(fm@frame, "formula") <- mf
+    }
+  }
+  fm
+}
+
 # ---- Shared emmeans Extraction (Freq & Bayes) ----
 
-.mm_compute_emm_from_model <- function(model_obj, df_safe, is_num_safe, vars_safe,
-                                       sd_mult, ci_level, is_freq, is_glm,
-                                       df_method = "asymptotic", force_df = FALSE,
-                                       use_response = TRUE, do_comp = FALSE, comp_null = 0,
-                                       contrasts_list = list(), p_adj = "holm") {
-  ci_lvl <- .mm_norm_ci(ci_level)
+.mm_compute_at_list <- function(df_safe, is_num_safe, vars_safe, sd_mult) {
   at_list <- list()
   for (v in vars_safe) {
     if (isTRUE(is_num_safe[[v]])) {
@@ -1369,6 +1400,12 @@
       at_list[[v]] <- mean(xv, na.rm = TRUE) + c(-1, 0, 1) * sd_mult * stats::sd(xv, na.rm = TRUE)
     }
   }
+  at_list
+}
+
+.mm_build_emm_grid <- function(model_obj, vars_safe, at_list, is_freq, is_glm,
+                               df_method = "asymptotic", force_df = FALSE,
+                               use_response = TRUE) {
   if (!is_glm && is_freq) {
     old_emm <- emmeans::emm_options(
       pbkrtest.limit = if (isTRUE(force_df)) Inf else 3000,
@@ -1378,9 +1415,8 @@
   }
 
   emm_args <- list(
-    object  = model_obj,
-    specs   = vars_safe,
-    options = list(level = ci_lvl)
+    object = model_obj,
+    specs  = vars_safe
   )
   if (length(at_list) > 0L) emm_args$at <- at_list
   if (!is_glm && is_freq) {
@@ -1390,12 +1426,16 @@
     emm_args$type <- "response"
   }
 
-  emm <- .mm_suppress_known_noise(do.call(emmeans::emmeans, emm_args))
-  tab <- as.data.frame(emm)
+  .mm_suppress_known_noise(do.call(emmeans::emmeans, emm_args))
+}
 
-  n_vars <- length(vars_safe)
+.mm_summarize_emm_grid <- function(emm, vars_safe, is_num_safe, ci_level,
+                                   is_freq, is_glm, df_method = "asymptotic") {
+  ci_lvl <- .mm_norm_ci(ci_level)
+  tab <- as.data.frame(summary(emm, level = ci_lvl))
+
   if (is_freq) {
-    se_idx <- grep("^SE$", colnames(tab))[1L]
+    se_idx  <- grep("^SE$", colnames(tab))[1L]
     est_col <- tab[, se_idx - 1L]
     se_col  <- tab[, "SE"]
     df_col  <- if ("df" %in% colnames(tab)) tab[, "df"] else rep(NA_real_, nrow(tab))
@@ -1417,19 +1457,6 @@
   emm_df$lower    <- as.numeric(lo_col)
   emm_df$upper    <- as.numeric(hi_col)
 
-  test_df <- NULL
-  stat_is_t <- FALSE
-  if (is_freq && isTRUE(do_comp)) {
-    td <- as.data.frame(.mm_suppress_known_noise(emmeans::test(emm, null = comp_null)))
-    rat_idx <- grep("ratio$", colnames(td))[1L]
-    stat_is_t <- grepl("t\\.ratio", colnames(td)[rat_idx])
-    test_df <- data.frame(
-      stat = as.numeric(td[, rat_idx]),
-      pval = as.numeric(td[, "p.value"]),
-      stringsAsFactors = FALSE
-    )
-  }
-
   df_disabled <- FALSE
   if (!is_glm && is_freq) {
     actual_df_mesg <- tryCatch(tolower(as.character(attr(emm@dffun, "mesg") %||% "")), error = function(e) "")
@@ -1439,86 +1466,16 @@
     }
   }
 
-  contrast_df <- NULL
-  contrast_est_name <- "estimate"
-  contrast_stat_is_t <- FALSE
-  if (length(contrasts_list) > 0L) {
-    # Validate contrast length matches emm rows
-    valid_contrs <- Filter(function(w) length(w) == nrow(emm_df), contrasts_list)
-    if (length(valid_contrs) > 0L) {
-      grid_obj <- if (is_glm && isTRUE(use_response)) emmeans::regrid(emm) else emm
-      ct_args <- list(object = grid_obj, method = valid_contrs)
-      if (is_freq) ct_args$adjust <- p_adj
-      ct_obj <- tryCatch(
-        .mm_suppress_known_noise(do.call(emmeans::contrast, ct_args)),
-        error = function(e) NULL
-      )
-      if (!is.null(ct_obj)) {
-        cdf_raw <- as.data.frame(summary(ct_obj, level = ci_lvl))
-        if (is_freq) {
-          se_i <- grep("^SE$", colnames(cdf_raw))[1L]
-          contrast_est_name <- colnames(cdf_raw)[se_i - 1L]
-          est_v <- as.numeric(cdf_raw[, se_i - 1L])
-          se_v  <- as.numeric(cdf_raw[, "SE"])
-          df_v  <- as.numeric(cdf_raw[, "df"])
-          rat_i <- grep("ratio$", colnames(cdf_raw))[1L]
-          contrast_stat_is_t <- grepl("t\\.ratio", colnames(cdf_raw)[rat_i])
-          stat_v <- as.numeric(cdf_raw[, rat_i])
-          pval_v <- as.numeric(cdf_raw[, "p.value"])
-          q_lo <- stats::qt(0.5 - 0.5 * ci_lvl, df = df_v)
-          q_hi <- stats::qt(0.5 + 0.5 * ci_lvl, df = df_v)
-          contrast_df <- data.frame(
-            contrast = names(valid_contrs),
-            estimate = est_v,
-            SE       = se_v,
-            df       = df_v,
-            lower    = est_v + q_lo * se_v,
-            upper    = est_v + q_hi * se_v,
-            stat     = stat_v,
-            pval     = pval_v,
-            stringsAsFactors = FALSE
-          )
-        } else {
-          contrast_est_name <- colnames(cdf_raw)[ncol(cdf_raw) - 2L]
-          contrast_df <- data.frame(
-            contrast = names(valid_contrs),
-            estimate = as.numeric(cdf_raw[, ncol(cdf_raw) - 2L]),
-            lower    = as.numeric(cdf_raw[, ncol(cdf_raw) - 1L]),
-            upper    = as.numeric(cdf_raw[, ncol(cdf_raw)]),
-            stringsAsFactors = FALSE
-          )
-        }
-      }
-    }
-  }
-
   list(
-    vars_safe          = vars_safe,
-    emm_df             = emm_df,
-    test_df            = test_df,
-    stat_is_t          = stat_is_t,
-    avgd_over          = as.character(emm@misc$avgd.over %||% character(0)),
-    df_disabled        = df_disabled,
-    contrast_df        = contrast_df,
-    contrast_est_name  = contrast_est_name,
-    contrast_stat_is_t = contrast_stat_is_t
+    vars_safe   = vars_safe,
+    emm_df      = emm_df,
+    avgd_over   = as.character(emm@misc$avgd.over %||% character(0)),
+    df_disabled = df_disabled
   )
 }
 
-.mm_compute_trends_from_model <- function(model_obj, df_safe, is_num_safe,
-                                          trend_var_safe, vars_safe,
-                                          sd_mult, ci_level, is_freq, is_glm,
-                                          df_method = "asymptotic", force_df = FALSE,
-                                          do_comp = FALSE, comp_null = 0,
-                                          contrasts_list = list(), p_adj = "holm") {
-  ci_lvl <- .mm_norm_ci(ci_level)
-  at_list <- list()
-  for (v in vars_safe) {
-    if (isTRUE(is_num_safe[[v]])) {
-      xv <- df_safe[[v]]
-      at_list[[v]] <- mean(xv, na.rm = TRUE) + c(-1, 0, 1) * sd_mult * stats::sd(xv, na.rm = TRUE)
-    }
-  }
+.mm_build_trends_grid <- function(model_obj, df_safe, trend_var_safe, vars_safe, at_list,
+                                  is_freq, is_glm, df_method = "asymptotic", force_df = FALSE) {
   if (!is_glm && is_freq) {
     old_emm <- emmeans::emm_options(
       pbkrtest.limit = if (isTRUE(force_df)) Inf else 3000,
@@ -1528,19 +1485,23 @@
   }
 
   tr_args <- list(
-    object  = model_obj,
-    data    = df_safe,
-    specs   = vars_safe,
-    var     = trend_var_safe,
-    options = list(level = ci_lvl)
+    object = model_obj,
+    data   = df_safe,
+    specs  = vars_safe,
+    var    = trend_var_safe
   )
   if (length(at_list) > 0L) tr_args$at <- at_list
   if (!is_glm && is_freq) {
     tr_args$lmer.df <- if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method
   }
 
-  emt <- .mm_suppress_known_noise(do.call(emmeans::emtrends, tr_args))
-  tab <- as.data.frame(emt)
+  .mm_suppress_known_noise(do.call(emmeans::emtrends, tr_args))
+}
+
+.mm_summarize_trends_grid <- function(emt, trend_var_safe, is_num_safe, ci_level,
+                                      is_freq, is_glm, df_method = "asymptotic") {
+  ci_lvl <- .mm_norm_ci(ci_level)
+  tab <- as.data.frame(summary(emt, level = ci_lvl))
   tr_idx <- grep("\\.trend$", colnames(tab))[1L]
   mod_cols <- colnames(tab)[seq_len(tr_idx - 1L)]
 
@@ -1559,19 +1520,6 @@
   tr_df$lower <- as.numeric(tab[, ncol(tab) - 1L])
   tr_df$upper <- as.numeric(tab[, ncol(tab)])
 
-  test_df <- NULL
-  stat_is_t <- FALSE
-  if (is_freq && isTRUE(do_comp)) {
-    td <- as.data.frame(.mm_suppress_known_noise(emmeans::test(emt, null = comp_null)))
-    rat_idx <- grep("ratio$", colnames(td))[1L]
-    stat_is_t <- grepl("t\\.ratio", colnames(td)[rat_idx])
-    test_df <- data.frame(
-      stat = as.numeric(td[, rat_idx]),
-      pval = as.numeric(td[, "p.value"]),
-      stringsAsFactors = FALSE
-    )
-  }
-
   df_disabled <- FALSE
   if (!is_glm && is_freq) {
     actual_df_mesg <- tryCatch(tolower(as.character(attr(emt@dffun, "mesg") %||% "")), error = function(e) "")
@@ -1581,63 +1529,206 @@
     }
   }
 
+  list(
+    trend_var_safe = trend_var_safe,
+    vars_safe      = mod_cols,
+    tr_df          = tr_df,
+    avgd_over      = as.character(emt@misc$avgd.over %||% character(0)),
+    df_disabled    = df_disabled
+  )
+}
+
+.mm_test_emm_grid <- function(grid, comp_null) {
+  td <- as.data.frame(.mm_suppress_known_noise(emmeans::test(grid, null = comp_null)))
+  rat_idx <- grep("ratio$", colnames(td))[1L]
+  list(
+    stat_is_t = grepl("t\\.ratio", colnames(td)[rat_idx]),
+    test_df = data.frame(
+      stat = as.numeric(td[, rat_idx]),
+      pval = as.numeric(td[, "p.value"]),
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
+.mm_contrast_raw_freq <- function(grid, contrs_named, is_glm, use_response, p_adj = "none", is_trends = FALSE) {
+  grid_obj <- if (!is_trends && is_glm && isTRUE(use_response)) emmeans::regrid(grid) else grid
+  ct_obj <- tryCatch(
+    .mm_suppress_known_noise(emmeans::contrast(grid_obj, method = contrs_named, adjust = p_adj)),
+    error = function(e) NULL
+  )
+  if (is.null(ct_obj)) return(NULL)
+  cdf_raw <- as.data.frame(summary(ct_obj))
+  se_i <- grep("^SE$", colnames(cdf_raw))[1L]
+  rat_i <- grep("ratio$", colnames(cdf_raw))[1L]
+  list(
+    est_name  = if (is_trends) "estimate" else colnames(cdf_raw)[se_i - 1L],
+    stat_is_t = grepl("t\\.ratio", colnames(cdf_raw)[rat_i]),
+    raw_df = data.frame(
+      contrast = names(contrs_named),
+      estimate = as.numeric(cdf_raw[, se_i - 1L]),
+      SE       = as.numeric(cdf_raw[, "SE"]),
+      df       = as.numeric(cdf_raw[, "df"]),
+      stat     = as.numeric(cdf_raw[, rat_i]),
+      pval     = as.numeric(cdf_raw[, "p.value"]),
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
+.mm_finalize_contrast_freq_df <- function(raw_df, ci_level, p_adj = NULL) {
+  if (is.null(raw_df) || nrow(raw_df) == 0L) return(NULL)
+  ci_lvl <- .mm_norm_ci(ci_level)
+  q_lo <- stats::qt(0.5 - 0.5 * ci_lvl, df = raw_df$df)
+  q_hi <- stats::qt(0.5 + 0.5 * ci_lvl, df = raw_df$df)
+  pv <- if (!is.null(p_adj)) stats::p.adjust(raw_df$pval, method = p_adj) else raw_df$pval
+  data.frame(
+    contrast = raw_df$contrast,
+    estimate = raw_df$estimate,
+    SE       = raw_df$SE,
+    df       = raw_df$df,
+    lower    = raw_df$estimate + q_lo * raw_df$SE,
+    upper    = raw_df$estimate + q_hi * raw_df$SE,
+    stat     = raw_df$stat,
+    pval     = as.numeric(pv),
+    stringsAsFactors = FALSE
+  )
+}
+
+.mm_contrast_raw_bayes <- function(grid, contrs_named, is_glm, use_response, is_trends = FALSE) {
+  grid_obj <- if (!is_trends && is_glm && isTRUE(use_response)) emmeans::regrid(grid) else grid
+  tryCatch(
+    .mm_suppress_known_noise(emmeans::contrast(grid_obj, method = contrs_named)),
+    error = function(e) NULL
+  )
+}
+
+.mm_summarize_contrast_bayes_obj <- function(ct_obj, cname, ci_level, is_trends = FALSE) {
+  if (is.null(ct_obj)) return(NULL)
+  ci_lvl <- .mm_norm_ci(ci_level)
+  cdf_raw <- as.data.frame(summary(ct_obj, level = ci_lvl))
+  list(
+    est_name = if (is_trends) "estimate" else colnames(cdf_raw)[ncol(cdf_raw) - 2L],
+    row_df = data.frame(
+      contrast = cname,
+      estimate = as.numeric(cdf_raw[, ncol(cdf_raw) - 2L]),
+      lower    = as.numeric(cdf_raw[, ncol(cdf_raw) - 1L]),
+      upper    = as.numeric(cdf_raw[, ncol(cdf_raw)]),
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
+.mm_compute_emm_from_model <- function(model_obj, df_safe, is_num_safe, vars_safe,
+                                       sd_mult, ci_level, is_freq, is_glm,
+                                       df_method = "asymptotic", force_df = FALSE,
+                                       use_response = TRUE, do_comp = FALSE, comp_null = 0,
+                                       contrasts_list = list(), p_adj = "holm") {
+  at_list <- .mm_compute_at_list(df_safe, is_num_safe, vars_safe, sd_mult)
+  emm <- .mm_build_emm_grid(
+    model_obj    = model_obj,
+    vars_safe    = vars_safe,
+    at_list      = at_list,
+    is_freq      = is_freq,
+    is_glm       = is_glm,
+    df_method    = df_method,
+    force_df     = force_df,
+    use_response = use_response
+  )
+  out <- .mm_summarize_emm_grid(emm, vars_safe, is_num_safe, ci_level, is_freq, is_glm, df_method = df_method)
+  test_df <- NULL
+  stat_is_t <- FALSE
+  if (is_freq && isTRUE(do_comp)) {
+    tres <- .mm_test_emm_grid(emm, comp_null)
+    test_df <- tres$test_df
+    stat_is_t <- tres$stat_is_t
+  }
+
   contrast_df <- NULL
+  contrast_est_name <- "estimate"
   contrast_stat_is_t <- FALSE
   if (length(contrasts_list) > 0L) {
-    valid_contrs <- Filter(function(w) length(w) == nrow(tr_df), contrasts_list)
+    valid_contrs <- Filter(function(w) length(w) == nrow(out$emm_df), contrasts_list)
     if (length(valid_contrs) > 0L) {
-      ct_args <- list(object = emt, method = valid_contrs)
-      if (is_freq) ct_args$adjust <- p_adj
-      ct_obj <- tryCatch(
-        .mm_suppress_known_noise(do.call(emmeans::contrast, ct_args)),
-        error = function(e) NULL
-      )
-      if (!is.null(ct_obj)) {
-        cdf_raw <- as.data.frame(summary(ct_obj, level = ci_lvl))
-        if (is_freq) {
-          se_i <- grep("^SE$", colnames(cdf_raw))[1L]
-          est_v <- as.numeric(cdf_raw[, se_i - 1L])
-          se_v  <- as.numeric(cdf_raw[, "SE"])
-          df_v  <- as.numeric(cdf_raw[, "df"])
-          rat_i <- grep("ratio$", colnames(cdf_raw))[1L]
-          contrast_stat_is_t <- grepl("t\\.ratio", colnames(cdf_raw)[rat_i])
-          stat_v <- as.numeric(cdf_raw[, rat_i])
-          pval_v <- as.numeric(cdf_raw[, "p.value"])
-          q_lo <- stats::qt(0.5 - 0.5 * ci_lvl, df = df_v)
-          q_hi <- stats::qt(0.5 + 0.5 * ci_lvl, df = df_v)
-          contrast_df <- data.frame(
-            contrast = names(valid_contrs),
-            estimate = est_v,
-            SE       = se_v,
-            df       = df_v,
-            lower    = est_v + q_lo * se_v,
-            upper    = est_v + q_hi * se_v,
-            stat     = stat_v,
-            pval     = pval_v,
-            stringsAsFactors = FALSE
-          )
-        } else {
-          contrast_df <- data.frame(
-            contrast = names(valid_contrs),
-            estimate = as.numeric(cdf_raw[, ncol(cdf_raw) - 2L]),
-            lower    = as.numeric(cdf_raw[, ncol(cdf_raw) - 1L]),
-            upper    = as.numeric(cdf_raw[, ncol(cdf_raw)]),
-            stringsAsFactors = FALSE
-          )
+      if (is_freq) {
+        cres <- .mm_contrast_raw_freq(emm, valid_contrs, is_glm, use_response, p_adj = p_adj, is_trends = FALSE)
+        if (!is.null(cres)) {
+          contrast_est_name <- cres$est_name
+          contrast_stat_is_t <- cres$stat_is_t
+          contrast_df <- .mm_finalize_contrast_freq_df(cres$raw_df, ci_level = ci_level)
+        }
+      } else {
+        ct_obj <- .mm_contrast_raw_bayes(emm, valid_contrs, is_glm, use_response, is_trends = FALSE)
+        if (!is.null(ct_obj)) {
+          bsum <- .mm_summarize_contrast_bayes_obj(ct_obj, names(valid_contrs), ci_level = ci_level, is_trends = FALSE)
+          contrast_est_name <- bsum$est_name
+          contrast_df <- bsum$row_df
         }
       }
     }
   }
 
-  list(
-    trend_var_safe     = trend_var_safe,
-    vars_safe          = mod_cols,
-    tr_df              = tr_df,
+  c(out, list(
     test_df            = test_df,
     stat_is_t          = stat_is_t,
-    avgd_over          = as.character(emt@misc$avgd.over %||% character(0)),
-    df_disabled        = df_disabled,
+    contrast_df        = contrast_df,
+    contrast_est_name  = contrast_est_name,
+    contrast_stat_is_t = contrast_stat_is_t
+  ))
+}
+
+.mm_compute_trends_from_model <- function(model_obj, df_safe, is_num_safe,
+                                          trend_var_safe, vars_safe,
+                                          sd_mult, ci_level, is_freq, is_glm,
+                                          df_method = "asymptotic", force_df = FALSE,
+                                          do_comp = FALSE, comp_null = 0,
+                                          contrasts_list = list(), p_adj = "holm") {
+  at_list <- .mm_compute_at_list(df_safe, is_num_safe, vars_safe, sd_mult)
+  emt <- .mm_build_trends_grid(
+    model_obj      = model_obj,
+    df_safe        = df_safe,
+    trend_var_safe = trend_var_safe,
+    vars_safe      = vars_safe,
+    at_list        = at_list,
+    is_freq        = is_freq,
+    is_glm         = is_glm,
+    df_method      = df_method,
+    force_df       = force_df
+  )
+  out <- .mm_summarize_trends_grid(emt, trend_var_safe, is_num_safe, ci_level, is_freq, is_glm, df_method = df_method)
+  test_df <- NULL
+  stat_is_t <- FALSE
+  if (is_freq && isTRUE(do_comp)) {
+    tres <- .mm_test_emm_grid(emt, comp_null)
+    test_df <- tres$test_df
+    stat_is_t <- tres$stat_is_t
+  }
+
+  contrast_df <- NULL
+  contrast_stat_is_t <- FALSE
+  if (length(contrasts_list) > 0L) {
+    valid_contrs <- Filter(function(w) length(w) == nrow(out$tr_df), contrasts_list)
+    if (length(valid_contrs) > 0L) {
+      if (is_freq) {
+        cres <- .mm_contrast_raw_freq(emt, valid_contrs, is_glm, use_response = FALSE, p_adj = p_adj, is_trends = TRUE)
+        if (!is.null(cres)) {
+          contrast_stat_is_t <- cres$stat_is_t
+          contrast_df <- .mm_finalize_contrast_freq_df(cres$raw_df, ci_level = ci_level)
+        }
+      } else {
+        ct_obj <- .mm_contrast_raw_bayes(emt, valid_contrs, is_glm, use_response = FALSE, is_trends = TRUE)
+        if (!is.null(ct_obj)) {
+          bsum <- .mm_summarize_contrast_bayes_obj(ct_obj, names(valid_contrs), ci_level = ci_level, is_trends = TRUE)
+          contrast_df <- bsum$row_df
+        }
+      }
+    }
+  }
+
+  c(out, list(
+    test_df            = test_df,
+    stat_is_t          = stat_is_t,
     contrast_df        = contrast_df,
     contrast_stat_is_t = contrast_stat_is_t
-  )
+  ))
 }
