@@ -646,3 +646,38 @@ test_that("Layer 4: Wave 2C remediation regressions (uncorrelated || slopes, sta
     expect_gt(abs(unname(plt_map[k]) - raw_m), 2.0)
   }
 })
+
+test_that("MixedModelsBLMM enforces overridable 25,000-row soft guardrail", {
+  set.seed(42)
+  n_big <- 25005L
+  df_big <- data.frame(
+    y = rnorm(n_big),
+    g = factor(rep(c("A", "B"), length.out = n_big)),
+    grp = factor(rep(c("G1", "G2", "G3"), length.out = n_big))
+  )
+  res <- jaspNg::jasp_test_run(
+    jaspMixedModelsNg::MixedModelsBLMM, df_big,
+    list(
+      dependent = "y",
+      fixedVariables = list("g"),
+      randomVariables = list("grp"),
+      fixedEffects = list(list(components = list("g"))),
+      mcmcChains = 2L,
+      mcmcBurnin = 50L,
+      mcmcSamples = 100L,
+      setSeed = TRUE,
+      seed = 1L
+    )
+  )
+  jaspNg::expect_valid_document(res$document)
+  lim_nodes <- Filter(
+    function(n) identical(n$type, "callout") && !is.null(n$limitInfo),
+    res$document$nodes
+  )
+  expect_equal(length(lim_nodes), 1L)
+  expect_equal(lim_nodes[[1L]]$limitInfo$stepId, "bayesian_mixed_model")
+  expect_equal(lim_nodes[[1L]]$limitInfo$metric, "rows")
+  expect_equal(lim_nodes[[1L]]$limitInfo$actual, n_big)
+  expect_equal(lim_nodes[[1L]]$limitInfo$limit, 25000L)
+  expect_true(isTRUE(lim_nodes[[1L]]$limitInfo$overridable))
+})

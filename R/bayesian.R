@@ -297,6 +297,22 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     return(report)
   }
 
+  n_rows <- nrow(prep$df_safe)
+  max_rows <- 25000L
+  jaspNg::jasp_check_limit(
+    "rows",
+    n_rows,
+    max_rows,
+    step_id = "bayesian_mixed_model",
+    title = if (is_glm) "Bayesian Generalized Linear Mixed Models (MCMC)" else "Bayesian Linear Mixed Models (MCMC)",
+    overridable = TRUE,
+    message = sprintf(
+      "Bayesian mixed model MCMC sampling on %s rows exceeds the default interactive limit of %s rows and may take longer to run. Click 'Run anyway' to proceed.",
+      format(n_rows, big.mark = ","),
+      format(max_rows, big.mark = ",")
+    )
+  )
+
   model <- tryCatch(
     {
       if (isTRUE(opts$set_seed)) {
