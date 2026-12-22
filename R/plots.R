@@ -695,7 +695,14 @@
         height          = 280L
       )
     } else if (identical(dtype, "histogram")) {
-      jaspGraphsNg::jg_histogram(values = as.numeric(mat), x_label = lbl, width = 420L, height = 280L)
+      vals <- as.numeric(mat)
+      vals <- vals[is.finite(vals)]
+      brks <- if (length(vals) >= 2L && stats::sd(vals) > 0) {
+        jaspGraphsNg::jg_histogram_bin_edges(vals)$edges
+      } else {
+        NULL
+      }
+      jaspGraphsNg::jg_histogram(values = vals, breaks = brks, x_label = lbl, width = 420L, height = 280L)
     } else if (identical(dtype, "density")) {
       lo_all <- min(mat, na.rm = TRUE)
       hi_all <- max(mat, na.rm = TRUE)

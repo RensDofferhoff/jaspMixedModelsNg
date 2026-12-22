@@ -13,6 +13,7 @@ Encoding: UTF-8
 Imports:
     afex,
     emmeans,
+    jaspBayesNg,
     jaspGraphsNg,
     jaspNg,
     lme4,
@@ -38,4 +39,5 @@ Collate:
 URL: https://github.com/RensDofferhoff/jaspMixedModelsNg
 Remotes:
     RensDofferhoff/jaspNg,
-    RensDofferhoff/jaspGraphsNg
+    RensDofferhoff/jaspGraphsNg,
+    RensDofferhoff/jaspBayesNg
