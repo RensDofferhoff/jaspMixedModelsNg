@@ -702,17 +702,32 @@
   disp <- function(col) tryCatch(data$display_name(col), error = function(e) col)
 
   # Check zero-variance / single-level variables (excluding dependentAggregation)
+  col_opt_name <- function(cn) {
+    if (identical(cn, dep_col)) "dependent"
+    else if (cn %in% random_vars) "randomVariables"
+    else "fixedVariables"
+  }
   check_cols <- setdiff(req_cols, agg_col)
   for (cn in check_cols) {
     v <- df[[cn]]
     if (is.factor(v) || is.character(v)) {
       if (length(unique(as.character(v))) < 2L) {
-        jaspNg::jasp_validation_error(sprintf("Variable '%s' must have at least 2 levels.", disp(cn)))
+        jaspNg::jasp_validation_error(
+          sprintf("Variable '%s' must have at least 2 levels.", disp(cn)),
+          option = col_opt_name(cn),
+          variable = disp(cn),
+          code = "min_levels"
+        )
       }
     } else {
       vn <- suppressWarnings(as.numeric(v))
       if (!all(is.finite(vn)) || stats::var(vn) == 0) {
-        jaspNg::jasp_validation_error(sprintf("Variable '%s' has zero variance.", disp(cn)))
+        jaspNg::jasp_validation_error(
+          sprintf("Variable '%s' has zero variance.", disp(cn)),
+          option = col_opt_name(cn),
+          variable = disp(cn),
+          code = "min_numeric_levels"
+        )
       }
     }
   }
@@ -753,7 +768,11 @@
     } else if (identical(opts$family, "bernoulli")) {
       u_lvls <- sort(unique(y_col))
       if (length(u_lvls) != 2L) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable contains only two levels.", fam_txt))
+        jaspNg::jasp_validation_error(
+          sprintf("%s requires that the dependent variable contains only two levels.", fam_txt),
+          option = "dependent",
+          variable = disp(dep_col)
+        )
       }
       binomial_success <- as.character(u_lvls[2L])
       df[[dep_col]] <- as.numeric(as.character(y_col) == binomial_success)
