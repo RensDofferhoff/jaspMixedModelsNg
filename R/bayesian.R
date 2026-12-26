@@ -27,6 +27,23 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     }
   }
 
+  # Rescale extreme Gaussian outcomes (~1e99 / ~1e-100) before Stan sampling so
+  # HMC diagnostics (R-hat, ESS) never underflow/overflow; normal-scale untouched.
+  is_gauss_id <- identical(kind, "BLMM") ||
+    (identical(kind, "BGLMM") && identical(family, "gaussian") && identical(link, "identity"))
+  y_scale <- 1.0
+  if (is_gauss_id) {
+    dep_col <- trimws(strsplit(formula_str, "~", fixed = TRUE)[[1L]][1L])
+    if (dep_col %in% names(df_safe) && is.numeric(df_safe[[dep_col]])) {
+      y_raw <- as.numeric(df_safe[[dep_col]])
+      y_spread <- max(abs(y_raw - mean(y_raw)))
+      if (is.finite(y_spread) && y_spread > 0 && (y_spread < 1e-3 || y_spread > 1e3)) {
+        y_scale <- y_spread
+        df_safe[[dep_col]] <- y_raw / y_scale
+      }
+    }
+  }
+
   stan_glmer  <- rstanarm::stan_glmer
   stan_lmer   <- rstanarm::stan_lmer
   contr.bayes <- stanova::contr.bayes
@@ -65,6 +82,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   if (!is.null(model$stanfit)) {
     model$stanfit@.MISC <- new.env(parent = emptyenv())
   }
+  attr(model, "jasp_y_scale") <- y_scale
   model
 }
 
@@ -123,15 +141,16 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
       )
     }
 
+    ys <- attr(model, "jasp_y_scale") %||% 1.0
     tables <- lapply(seq_along(sm), function(i) {
       df_i <- as.data.frame(sm[[i]], stringsAsFactors = FALSE)
       list(
         name_raw = names(sm)[i],
         Variable = as.character(df_i$Variable),
-        Mean     = as.numeric(df_i$Mean),
-        MAD_SD   = as.numeric(df_i$MAD_SD),
-        lower    = as.numeric(df_i[, 4L]),
-        upper    = as.numeric(df_i[, 6L]),
+        Mean     = as.numeric(df_i$Mean) * ys,
+        MAD_SD   = as.numeric(df_i$MAD_SD) * ys,
+        lower    = as.numeric(df_i[, 4L]) * ys,
+        upper    = as.numeric(df_i[, 6L]) * ys,
         rhat     = as.numeric(df_i$rhat),
         ess_bulk = as.numeric(df_i$ess_bulk),
         ess_tail = as.numeric(df_i$ess_tail)
@@ -148,12 +167,15 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
 .mm_loo_waic_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(model) {
     jaspNg::jasp_check_cancelled()
+    ys <- attr(model, "jasp_y_scale") %||% 1.0
+    nobs_i <- length(stats::fitted(model))
+    ic_shift <- if (ys != 1.0) 2.0 * nobs_i * log(ys) else 0.0
     w <- .mm_suppress_known_noise(loo::waic(model))
     l <- .mm_suppress_known_noise(loo::loo(model))
     list(
-      waic       = as.numeric(w$estimates["waic", "Estimate"]),
+      waic       = as.numeric(w$estimates["waic", "Estimate"]) + ic_shift,
       waic_se    = as.numeric(w$estimates["waic", "SE"]),
-      loo        = as.numeric(l$estimates["looic", "Estimate"]),
+      loo        = as.numeric(l$estimates["looic", "Estimate"]) + ic_shift,
       loo_se     = as.numeric(l$estimates["looic", "SE"]),
       n_bad_waic = as.integer(sum(w$pointwise[, 2L] > 0.4, na.rm = TRUE)),
       n_bad_loo  = as.integer(length(loo::pareto_k_ids(l, threshold = 0.7)))
@@ -163,6 +185,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
 .mm_fe_bayes_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(model, ci_level) {
     jaspNg::jasp_check_cancelled()
+    ys <- attr(model, "jasp_y_scale") %||% 1.0
     ci_lvl <- .mm_norm_ci(ci_level)
     ms <- .mm_suppress_known_noise(
       rstan::summary(model$stanfit, probs = c(0.5 - 0.5 * ci_lvl, 0.5 + 0.5 * ci_lvl))$summary
@@ -174,10 +197,10 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     fe <- ms[keep, , drop = FALSE]
     list(
       rownames = rownames(fe),
-      estimate = as.numeric(fe[, 1L]),
-      se       = as.numeric(fe[, 3L]),
-      lower    = as.numeric(fe[, 4L]),
-      upper    = as.numeric(fe[, 5L]),
+      estimate = as.numeric(fe[, 1L]) * ys,
+      se       = as.numeric(fe[, 3L]) * ys,
+      lower    = as.numeric(fe[, 4L]) * ys,
+      upper    = as.numeric(fe[, 5L]) * ys,
       neff     = as.numeric(fe[, 6L]),
       rhat     = as.numeric(fe[, 7L])
     )
@@ -186,19 +209,26 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
 .mm_re_bayes_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(model) {
     jaspNg::jasp_check_cancelled()
+    ys <- attr(model, "jasp_y_scale") %||% 1.0
     vc_raw <- rstanarm:::VarCorr.stanreg(model)
     var_corr <- lapply(seq_along(vc_raw), function(gi) {
       tv <- vc_raw[[gi]]
       list(
         group  = names(vc_raw)[gi],
-        stddev = attr(tv, "stddev"),
+        stddev = attr(tv, "stddev") * ys,
         corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
       )
     })
-    res_sigma <- tryCatch(as.numeric(rstanarm:::sigma.stanreg(model)), error = function(e) NA_real_)
+    res_sigma <- tryCatch(as.numeric(rstanarm:::sigma.stanreg(model)) * ys, error = function(e) NA_real_)
     re_raw <- rstanarm::ranef(model)
     ranef_list <- lapply(seq_along(re_raw), function(gi) {
-      list(group = names(re_raw)[gi], df = as.data.frame(re_raw[[gi]]))
+      rdf <- as.data.frame(re_raw[[gi]])
+      if (ys != 1.0) {
+        for (ci in seq_along(rdf)) {
+          if (is.numeric(rdf[[ci]])) rdf[[ci]] <- rdf[[ci]] * ys
+        }
+      }
+      list(group = names(re_raw)[gi], df = rdf)
     })
     list(var_corr = var_corr, res_sigma = res_sigma, ranef_list = ranef_list)
   }

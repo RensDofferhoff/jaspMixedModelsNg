@@ -64,6 +64,24 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
   form <- stats::as.formula(formula_str, env = new.env(parent = baseenv()))
 
+  # Scale-invariance guard for extreme Gaussian outcomes (~1e99 / ~1e-100) so Satterthwaite/KR
+  # numerical Hessians never overflow df to Inf or underflow df/p to NA; normal-scale untouched.
+  is_gauss_id <- identical(kind, "LMM") ||
+    (identical(kind, "GLMM") && identical(family, "gaussian") && identical(link, "identity"))
+  y_scale <- 1.0
+  if (is_gauss_id) {
+    dep_col <- trimws(strsplit(formula_str, "~", fixed = TRUE)[[1L]][1L])
+    if (dep_col %in% names(df_c) && is.numeric(df_c[[dep_col]])) {
+      y_raw <- as.numeric(df_c[[dep_col]])
+      y_spread <- max(abs(y_raw - mean(y_raw)))
+      if (is.finite(y_spread) && y_spread > 0 && (y_spread < 1e-3 || y_spread > 1e3)) {
+        y_scale <- y_spread
+        df_c[[dep_col]] <- y_raw / y_scale
+        mer_box <- NULL
+      }
+    }
+  }
+
   is_intercept_ml <- !isTRUE(has_fixed_terms) &&
     (test_method %in% c("likelihoodRatioTest", "parametricBootstrap"))
 
@@ -188,24 +206,34 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   # Fit statistics & sample sizes
   ll <- stats::logLik(full_model)
   is_reml <- lme4::isREML(full_model)
+  nobs_i <- as.integer(nrow(full_model@frame))
+  p_fe <- length(lme4::fixef(full_model))
+  ll_shift <- if (y_scale != 1.0) -(if (is_reml) (nobs_i - p_fe) else nobs_i) * log(y_scale) else 0.0
+  dev_shift <- -2.0 * ll_shift
   fit_stats <- list(
     is_reml       = is_reml,
-    deviance      = if (!is_reml) as.numeric(stats::deviance(full_model, REML = FALSE)) else NA_real_,
-    deviance_reml = if (is_reml)  as.numeric(lme4::REMLcrit(full_model)) else NA_real_,
-    loglik        = as.numeric(ll),
+    deviance      = if (!is_reml) as.numeric(stats::deviance(full_model, REML = FALSE)) + dev_shift else NA_real_,
+    deviance_reml = if (is_reml)  as.numeric(lme4::REMLcrit(full_model)) + dev_shift else NA_real_,
+    loglik        = as.numeric(ll) + ll_shift,
     df            = as.integer(attr(ll, "df")),
-    aic           = as.numeric(stats::AIC(full_model)),
-    bic           = as.numeric(stats::BIC(full_model)),
-    nobs          = as.integer(nrow(full_model@frame)),
+    aic           = as.numeric(stats::AIC(full_model)) + dev_shift,
+    bic           = as.numeric(stats::BIC(full_model)) + dev_shift,
+    nobs          = nobs_i,
     ngrps         = vapply(full_model@flist, function(f) as.integer(nlevels(f)), integer(1L))
   )
 
   # Fixed effects coefficients
   fe_mat <- summary(full_model)$coefficients
+  fe_num <- unname(as.matrix(fe_mat))
+  if (y_scale != 1.0) {
+    cn_fe <- colnames(fe_mat)
+    scale_cols <- which(cn_fe %in% c("Estimate", "Std. Error"))
+    if (length(scale_cols) > 0L) fe_num[, scale_cols] <- fe_num[, scale_cols] * y_scale
+  }
   fe_coef <- list(
     rownames = rownames(fe_mat),
     colnames = colnames(fe_mat),
-    mat      = unname(as.matrix(fe_mat))
+    mat      = fe_num
   )
 
   # Variance/Correlation components
@@ -214,16 +242,22 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     tv <- vc_raw[[gi]]
     list(
       group  = names(vc_raw)[gi],
-      stddev = attr(tv, "stddev"),
+      stddev = attr(tv, "stddev") * y_scale,
       corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
     )
   })
-  res_sigma <- tryCatch(as.numeric(stats::sigma(full_model)), error = function(e) NA_real_)
+  res_sigma <- tryCatch(as.numeric(stats::sigma(full_model)) * y_scale, error = function(e) NA_real_)
 
   # Random effects estimates
   re_raw <- lme4::ranef(full_model)
   ranef_list <- lapply(seq_along(re_raw), function(gi) {
-    list(group = names(re_raw)[gi], df = as.data.frame(re_raw[[gi]]))
+    rdf <- as.data.frame(re_raw[[gi]])
+    if (y_scale != 1.0) {
+      for (ci in seq_along(rdf)) {
+        if (is.numeric(rdf[[ci]])) rdf[[ci]] <- rdf[[ci]] * y_scale
+      }
+    }
+    list(group = names(re_raw)[gi], df = rdf)
   })
 
   # Convergence / singularity diagnostics
