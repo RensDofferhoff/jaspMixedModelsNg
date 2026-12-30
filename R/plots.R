@@ -17,15 +17,12 @@
 .mm_combine_factor_cols <- function(df, cols) {
   if (length(cols) == 1L) {
     v <- df[[cols[1L]]]
-    lvls <- if (is.factor(v)) levels(droplevels(v)) else sort(unique(as.character(v)))
+    lvls <- jaspNg::jasp_factor_levels(v, observed_only = TRUE)
     return(list(vals = as.character(v), levels = lvls))
   }
   parts <- lapply(cols, function(c) as.character(df[[c]]))
   comb <- do.call(paste, c(parts, list(sep = " / ")))
-  lvl_list <- lapply(cols, function(c) {
-    v <- df[[c]]
-    if (is.factor(v)) levels(droplevels(v)) else sort(unique(as.character(v)))
-  })
+  lvl_list <- lapply(cols, function(c) jaspNg::jasp_factor_levels(df[[c]], observed_only = TRUE))
   grid <- do.call(expand.grid, c(rev(lvl_list), list(stringsAsFactors = FALSE)))
   grid <- grid[, rev(seq_len(ncol(grid))), drop = FALSE]
   lvls <- do.call(paste, c(as.list(grid), list(sep = " / ")))
@@ -37,7 +34,7 @@
                                      model_emm_df = NULL, x_cols = character(0),
                                      t_cols = character(0), p_cols = character(0),
                                      panel_vals = character(0)) {
-  ci_lvl <- .mm_norm_ci(ci_level)
+  ci_lvl <- as.numeric(ci_level)[1L]
   has_trace <- length(t_lvls) > 0L
 
   # Optionally compute Cousineau-Morey within-subject correction across cells per bg unit
@@ -156,12 +153,7 @@
   }
 
   tick_vals <- seq.int(0L, n_x - 1L)
-  label_expr <- paste(
-    vapply(seq_len(n_x), function(i) {
-      sprintf("(datum.value == %d ? %s : '')", i - 1L, jsonlite::toJSON(x_lvls[i], auto_unbox = TRUE))
-    }, character(1L)),
-    collapse = " || "
-  )
+  label_expr <- jaspGraphsNg::jg_build_label_expr(x_lvls)
   x_axis  <- jaspGraphsNg::vl_axis(values = tick_vals, labelExpr = label_expr, grid = FALSE, title = x_title)
   x_scale <- jaspGraphsNg::vl_scale(domain = c(-0.5, n_x - 0.5))
   y_scale <- jaspGraphsNg::vl_scale(zero = FALSE)
@@ -201,10 +193,8 @@
           gv <- sub$y_val
           gr <- sub$`_row_id`
 
-          if (identical(elem, "violin") && length(gv) >= 2L && stats::sd(gv) > 0) {
-            lo_g <- min(gv); hi_g <- max(gv)
-            pad <- max((hi_g - lo_g) * 0.15, 1e-3)
-            d <- stats::density(gv, from = lo_g - pad, to = hi_g + pad, n = 64L)
+          if (identical(elem, "violin") && length(gv) >= 2L && (max(gv) - min(gv)) > 0) {
+            d <- jaspGraphsNg::jg_fft_kde(gv, n_grid = 64L)
             pk <- max(d$y); if (!is.finite(pk) || pk <= 0) pk <- 1.0
             hw <- cell_span * min(1.2, max(0.3, as.numeric(opts$plot_element_width)))
             sc <- (d$y / pk) * hw
@@ -251,7 +241,7 @@
         layers[[length(layers) + 1L]] <- do.call(
           jaspGraphsNg::vl_encode,
           c(list(jaspGraphsNg::vl_chart(vdf) |>
-                   jaspGraphsNg::vl_mark_area(orient = "horizontal", opacity = alpha_val * 0.55, strokeWidth = 1.0)),
+                   jaspGraphsNg::vl_mark_area(orient = "horizontal", opacity = alpha_val * 0.55, strokeWidth = 1.0, clip = TRUE)),
             v_enc)
         )
       }
@@ -299,7 +289,7 @@
         if (!is.null(col_enc)) o_enc$color <- col_enc
         layers[[length(layers) + 1L]] <- do.call(
           jaspGraphsNg::vl_encode,
-          c(list(jaspGraphsNg::vl_chart(odf) |> jaspGraphsNg::vl_mark_circle()), o_enc)
+          c(list(jaspGraphsNg::vl_chart(odf) |> jaspGraphsNg::vl_mark_circle(clip = TRUE)), o_enc)
         ) |> jaspGraphsNg::vl_params(jaspGraphsNg::vl_select_points("jasp_select", fields = "_row_id", toggle = TRUE))
       }
     }
@@ -309,10 +299,22 @@
       jh <- max(0.0, as.numeric(opts$plot_jitter_height))
       seed_val <- if (isTRUE(opts$set_seed)) as.integer(opts$seed) else 42L
       jdf <- bg_slice
-      jaspNg::jasp_with_seed(seed_val, {
-        jdf$x_jit <- jdf$x_base + if (jw > 0) stats::runif(nrow(jdf), -jw, jw) else 0.0
-        jdf$y_jit <- jdf$y_val  + if (jh > 0) stats::runif(nrow(jdf), -jh, jh) else 0.0
-      })
+      if (identical(elem, "beeswarm")) {
+        cell_key <- if (has_trace) paste(jdf$x_lbl, jdf$t_lbl, sep = "|") else as.character(jdf$x_lbl)
+        x_off <- numeric(nrow(jdf))
+        u_cells <- unique(cell_key)
+        for (ci in seq_along(u_cells)) {
+          idx <- which(cell_key == u_cells[[ci]])
+          x_off[idx] <- jaspGraphsNg::jg_beeswarm_offsets(jdf$y_val[idx], max_jitter = jw, seed = seed_val + ci - 1L)
+        }
+        jdf$x_jit <- jdf$x_base + x_off
+        jdf$y_jit <- jdf$y_val + if (jh > 0) jaspNg::jasp_with_seed(seed_val, stats::runif(nrow(jdf), -jh, jh)) else 0.0
+      } else {
+        jaspNg::jasp_with_seed(seed_val, {
+          jdf$x_jit <- jdf$x_base + if (jw > 0) stats::runif(nrow(jdf), -jw, jw) else 0.0
+          jdf$y_jit <- jdf$y_val  + if (jh > 0) stats::runif(nrow(jdf), -jh, jh) else 0.0
+        })
+      }
       pt_tt <- list(
         jaspGraphsNg::vl_tooltip("_row_id:Q", title = "Row"),
         jaspGraphsNg::vl_tooltip("x_lbl:N", title = x_title),
@@ -331,7 +333,7 @@
       if (!is.null(shape_enc)) j_enc$shape <- shape_enc
       layers[[length(layers) + 1L]] <- do.call(
         jaspGraphsNg::vl_encode,
-        c(list(jaspGraphsNg::vl_chart(jdf) |> jaspGraphsNg::vl_mark_point(filled = TRUE, strokeWidth = 0.4)), j_enc)
+        c(list(jaspGraphsNg::vl_chart(jdf) |> jaspGraphsNg::vl_mark_point(filled = TRUE, strokeWidth = 0.4, clip = TRUE)), j_enc)
       ) |> jaspGraphsNg::vl_params(jaspGraphsNg::vl_select_points("jasp_select", fields = "_row_id", toggle = TRUE))
     }
 
@@ -355,7 +357,7 @@
       if (!is.null(shape_enc)) c_enc$shape <- shape_enc
       layers[[length(layers) + 1L]] <- do.call(
         jaspGraphsNg::vl_encode,
-        c(list(jaspGraphsNg::vl_chart(uniq_df) |> jaspGraphsNg::vl_mark_point(filled = TRUE, opacity = alpha_val)), c_enc)
+        c(list(jaspGraphsNg::vl_chart(uniq_df) |> jaspGraphsNg::vl_mark_point(filled = TRUE, opacity = alpha_val, clip = TRUE)), c_enc)
       )
     }
   }
@@ -398,7 +400,7 @@
       }
       layers[[length(layers) + 1L]] <- do.call(
         jaspGraphsNg::vl_encode,
-        c(list(jaspGraphsNg::vl_chart(summary_df) |> jaspGraphsNg::vl_mark_line(strokeWidth = 2.0 * rel_data)), ln_enc)
+        c(list(jaspGraphsNg::vl_chart(summary_df) |> jaspGraphsNg::vl_mark_line(strokeWidth = 2.0 * rel_data, clip = TRUE)), ln_enc)
       )
     }
 
@@ -419,7 +421,7 @@
     layers[[length(layers) + 1L]] <- do.call(
       jaspGraphsNg::vl_encode,
       c(list(jaspGraphsNg::vl_chart(summary_df) |>
-               jaspGraphsNg::vl_mark_point(filled = TRUE, size = 80 * rel_data)), pt_enc)
+               jaspGraphsNg::vl_mark_point(filled = TRUE, size = 80 * rel_data, clip = TRUE)), pt_enc)
     )
   }
 
@@ -514,7 +516,7 @@
     paste(vapply(panel_safe, function(s) prep$safe_to_display[[s]] %||% s, character(1L)), collapse = " \u273B ")
   } else ""
 
-  ci_pct <- round(100 * .mm_norm_ci(opts$plot_ci_level), 1)
+  ci_pct <- round(100 * opts$plot_ci_level, 1)
   y_axis_lbl <- if (!identical(opts$plot_ci_type, "none")) {
     sprintf("%s (%s%% CI)", y_title, ci_pct)
   } else y_title
@@ -657,7 +659,7 @@
           stringsAsFactors = FALSE
         )
         spec <- jaspGraphsNg::vl_chart(df) |>
-          jaspGraphsNg::vl_mark_circle(size = 34, opacity = 0.6) |>
+          jaspGraphsNg::vl_mark_circle(size = 34, opacity = 0.6, clip = TRUE) |>
           jaspGraphsNg::vl_encode(
             x = jaspGraphsNg::vl_q("x", title = lbl1, scale = jaspGraphsNg::vl_scale(zero = FALSE)),
             y = jaspGraphsNg::vl_q("y", title = lbl2, scale = jaspGraphsNg::vl_scale(zero = FALSE)),
@@ -704,14 +706,12 @@
       }
       jaspGraphsNg::jg_histogram(values = vals, breaks = brks, x_label = lbl, width = 420L, height = 280L)
     } else if (identical(dtype, "density")) {
-      lo_all <- min(mat, na.rm = TRUE)
-      hi_all <- max(mat, na.rm = TRUE)
-      pad <- max((hi_all - lo_all) * 0.15, 1e-4)
       parts <- list()
       for (c_idx in seq_len(n_ch)) {
         cv <- mat[, c_idx]
-        if (length(cv) >= 2L && stats::sd(cv) > 0) {
-          d <- stats::density(cv, from = lo_all - pad, to = hi_all + pad, n = 128L)
+        cv <- cv[is.finite(cv)]
+        if (length(cv) >= 2L && (max(cv) - min(cv)) > 0) {
+          d <- jaspGraphsNg::jg_fft_kde(cv, n_grid = 128L)
           parts[[length(parts) + 1L]] <- data.frame(
             x = as.numeric(d$x),
             density = as.numeric(d$y),

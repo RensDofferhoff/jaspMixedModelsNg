@@ -128,7 +128,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
 .mm_stanova_summary_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(model, ci_level, estimate_type) {
     jaspNg::jasp_check_cancelled()
-    ci_lvl <- .mm_norm_ci(ci_level)
+    ci_lvl <- as.numeric(ci_level)[1L]
     probs  <- c(0.5 - 0.5 * ci_lvl, 0.5, 0.5 + 0.5 * ci_lvl)
     diff_int <- identical(estimate_type, "deviation")
 
@@ -186,7 +186,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   function(model, ci_level) {
     jaspNg::jasp_check_cancelled()
     ys <- attr(model, "jasp_y_scale") %||% 1.0
-    ci_lvl <- .mm_norm_ci(ci_level)
+    ci_lvl <- as.numeric(ci_level)[1L]
     ms <- .mm_suppress_known_noise(
       rstan::summary(model$stanfit, probs = c(0.5 - 0.5 * ci_lvl, 0.5 + 0.5 * ci_lvl))$summary
     )
@@ -388,7 +388,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   hmc <- .mm_hmc_diagnostics_step(model)
 
   # 1. Stanova summary tables (one per fixed effect term + Intercept)
-  ci_pct <- round(100 * .mm_norm_ci(opts$ci_level), 1)
+  ci_pct <- round(100 * opts$ci_level, 1)
   ci_ot  <- sprintf("%s%% CI", ci_pct)
   re_disp <- vapply(prep$random_vars_safe, function(s) prep$safe_to_display[[s]] %||% s, character(1L))
   base_fns <- c(.mm_msg_re_grouping(re_disp))
@@ -483,7 +483,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
       title     = title_str,
       columns   = cols,
       rows      = rows,
-      footnotes = .mm_make_footnotes(base_fns, paste0("st", ti))
+      footnotes = base_fns
     )
   }
   report$section("stanova", "Model Summary", stanova_nodes)
@@ -514,7 +514,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
         jaspNg::jasp_col("looSE", "SE (LOO)", "number")
       ),
       rows = list(list(waic = lw$waic, waicSE = lw$waic_se, loo = lw$loo, looSE = lw$loo_se)),
-      footnotes = .mm_make_footnotes(fit_fns, "fitb")
+      footnotes = fit_fns
     )
 
     sz_cols <- list(jaspNg::jasp_col("observations", "Observations", "int"))
@@ -564,7 +564,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
       title     = "Fixed Effects Estimates",
       columns   = fecols,
       rows      = ferows,
-      footnotes = .mm_make_footnotes(.mm_msg_interpretability_bayesian(), "feb")
+      footnotes = .mm_msg_interpretability_bayesian()
     )
   }
 

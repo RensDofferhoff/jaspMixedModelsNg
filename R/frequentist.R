@@ -644,7 +644,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     title     = "ANOVA Summary",
     columns   = acols,
     rows      = arows,
-    footnotes = .mm_make_footnotes(afns, "anova")
+    footnotes = afns
   )
 
   # 2. Model Summary (Fit statistics + Sample sizes)
@@ -676,7 +676,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
       title     = "Fit statistics",
       columns   = fs_cols,
       rows      = list(fs_row),
-      footnotes = .mm_make_footnotes(fs_fn, "fit")
+      footnotes = fs_fn
     )
 
     sz_cols <- list(jaspNg::jasp_col("observations", "Observations", "int"))
@@ -739,7 +739,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
       title     = "Fixed Effects Estimates",
       columns   = fecols,
       rows      = ferows,
-      footnotes = .mm_make_footnotes(fefns, "fe")
+      footnotes = fefns
     )
   }
 

@@ -1,31 +1,12 @@
 # Shared helpers, option schemas, D11-safe formula & term builders,
 # and shared EMM / Trends / Variance / Random-Effects formatters for `jaspMixedModelsNg`.
 
-.mm_norm_ci <- function(v) {
-  v <- suppressWarnings(as.numeric(v)[1L])
-  if (!is.finite(v)) return(0.95)
-  if (v > 1.0 && v < 100.0) v <- v / 100.0
-  min(max(v, 0.001), 0.9999)
-}
-
 .mm_vovk_sellke_mpr <- function(p) {
   jaspBayesNg::jb_vovk_sellke_mpr(p)
 }
 
 .mm_is_wholenumber <- function(x, tol = 0.01) {
   abs(x - round(x)) < tol
-}
-
-.mm_unwrap_val <- function(x) {
-  if (is.list(x) && !is.null(names(x)) && "value" %in% names(x)) x$value else x
-}
-
-.mm_make_footnotes <- function(texts, prefix = "fn") {
-  if (is.null(texts) || length(texts) == 0L) return(NULL)
-  texts <- as.character(unlist(texts, use.names = FALSE))
-  texts <- texts[nzchar(texts)]
-  if (length(texts) == 0L) return(NULL)
-  lapply(seq_along(texts), function(i) jaspNg::jasp_footnote(paste0(prefix, "_", i), texts[i]))
 }
 
 .mm_suppress_known_noise <- function(expr) {
@@ -53,12 +34,22 @@
     random_variables = jaspNg::opt_vars(default = character(0)),
 
     # MixedModelsModel.qml
-    fixed_effects     = jaspNg::opt_list(default = list()),
+    fixed_effects     = jaspNg::opt_terms(default = list(), include_nuisance = FALSE),
     include_intercept = jaspNg::opt_bool(default = TRUE),
-    random_effects    = jaspNg::opt_list(default = list()),
-    correlations      = jaspNg::opt_bool(default = TRUE),
-    random_components = jaspNg::opt_list(default = list()),
-    random_slopes     = jaspNg::opt_bool(default = TRUE),
+    random_effects    = jaspNg::opt_list(
+      default = list(),
+      item_schema = jaspNg::jasp_options(
+        value             = jaspNg::opt_var(default = ""),
+        correlations      = jaspNg::opt_bool(default = TRUE),
+        random_components = jaspNg::opt_list(
+          default = list(),
+          item_schema = jaspNg::jasp_options(
+            value         = jaspNg::opt_vars(default = character(0)),
+            random_slopes = jaspNg::opt_bool(default = TRUE)
+          )
+        )
+      )
+    ),
 
     # MixedModelsPlots.qml
     plot_horizontal_axis     = jaspNg::opt_list(default = list()),
@@ -69,7 +60,7 @@
       choices = if (is_freq) c("model", "none", "mean", "within", "between") else c("model", "none", "mean"),
       default = "model"
     ),
-    plot_ci_level            = jaspNg::opt_number(default = 0.95, min = 0.01, max = 99.99),
+    plot_ci_level            = jaspNg::opt_ci(default = 0.95),
     plot_levels_by_color     = jaspNg::opt_bool(default = FALSE),
     plot_levels_by_shape     = jaspNg::opt_bool(default = TRUE),
     plot_levels_by_linetype  = jaspNg::opt_bool(default = TRUE),
@@ -78,7 +69,7 @@
       choices = c("jitter", "violin", "boxplot", "count", "beeswarm", "boxjitter"),
       default = "jitter"
     ),
-    plot_transparency        = jaspNg::opt_number(default = 0.7, min = 0.0, max = 1.0),
+    plot_transparency        = jaspNg::opt_proportion(default = 0.7),
     plot_jitter_width        = jaspNg::opt_number(default = 0.1, min = 0.0, max = 20.0),
     plot_jitter_height       = jaspNg::opt_number(default = 0.0, min = 0.0, max = 20.0),
     plot_element_width       = jaspNg::opt_number(default = 1.0, min = 0.001, max = 20.0),
@@ -110,16 +101,16 @@
     seed                          = jaspNg::opt_int(default = 1L, min = -2147483647L, max = 2147483647L),
 
     # Estimated marginal means
-    marginal_means_terms    = jaspNg::opt_list(default = list()),
-    marginal_means_ci_level = jaspNg::opt_number(default = 0.95, min = 0.01, max = 99.99),
+    marginal_means_terms    = jaspNg::opt_terms(default = list(), include_nuisance = FALSE),
+    marginal_means_ci_level = jaspNg::opt_ci(default = 0.95),
     marginal_means_sd       = jaspNg::opt_number(default = 1.0, min = 0.0, max = 100.0),
     marginal_means_contrast = jaspNg::opt_bool(default = FALSE),
     contrasts               = jaspNg::opt_list(default = list()),
 
     # Estimated trends
     trends_trend_variable = jaspNg::opt_any(default = ""),
-    trends_variables      = jaspNg::opt_list(default = list()),
-    trends_ci_level       = jaspNg::opt_number(default = 0.95, min = 0.01, max = 99.99),
+    trends_variables      = jaspNg::opt_terms(default = list(), include_nuisance = FALSE),
+    trends_ci_level       = jaspNg::opt_ci(default = 0.95),
     trends_sd             = jaspNg::opt_number(default = 1.0, min = 0.0, max = 100.0),
     trends_contrast       = jaspNg::opt_bool(default = FALSE),
     trends_contrasts      = jaspNg::opt_list(default = list())
@@ -190,10 +181,10 @@
     defs$mcmc_adapt_delta    <- jaspNg::opt_number(default = 0.80, min = 0.5, max = 1.0)
     defs$mcmc_max_treedepth  <- jaspNg::opt_int(default = 10L, min = 5L, max = 30L)
     defs$estimate_type       <- jaspNg::opt_enum(choices = c("deviation", "marginalMeans"), default = "deviation")
-    defs$ci_level            <- jaspNg::opt_number(default = 0.95, min = 0.01, max = 99.99)
+    defs$ci_level            <- jaspNg::opt_ci(default = 0.95)
 
-    defs$mcmc_diagnostics_horizontal <- jaspNg::opt_list(default = list())
-    defs$mcmc_diagnostics_vertical   <- jaspNg::opt_list(default = list())
+    defs$mcmc_diagnostics_horizontal <- jaspNg::opt_terms(default = list(), include_nuisance = FALSE)
+    defs$mcmc_diagnostics_vertical   <- jaspNg::opt_terms(default = list(), include_nuisance = FALSE)
     defs$mcmc_diagnostics_type       <- jaspNg::opt_enum(
       choices = c("traceplot", "scatterplot", "histogram", "density", "autocorrelation"),
       default = "traceplot"
@@ -206,85 +197,18 @@
 # ---- QML option parsing helpers ----
 
 .mm_parse_fixed_terms <- function(raw) {
-  val <- .mm_unwrap_val(raw)
-  out <- list()
-  if (is.character(val)) {
-    for (nm in val[nzchar(val)]) {
-      comps <- trimws(strsplit(nm, "[:*]", perl = TRUE)[[1L]])
-      comps <- comps[nzchar(comps)]
-      if (length(comps) > 0L) out[[length(out) + 1L]] <- comps
-    }
-    return(out)
-  }
-  if (!is.list(val) || length(val) == 0L) return(out)
-  for (item in val) {
-    u <- .mm_unwrap_val(item)
-    if (is.list(u) && !is.null(names(u))) {
-      comps <- if ("components" %in% names(u)) u$components
-               else if ("variable" %in% names(u)) u$variable
-               else if ("value" %in% names(u)) u$value
-               else u
-    } else {
-      comps <- u
-    }
-    comps <- as.character(unlist(comps, use.names = FALSE))
-    comps <- comps[nzchar(comps)]
-    if (length(comps) > 0L) out[[length(out) + 1L]] <- comps
-  }
-  out
+  jaspNg::jasp_parse_model_terms(raw, include_nuisance = FALSE)
 }
 
 .mm_parse_var_list <- function(raw) {
-  val <- .mm_unwrap_val(raw)
-  out <- character(0)
-  if (is.null(val)) return(out)
-  if (is.character(val)) return(val[nzchar(val)])
-  if (!is.list(val) || length(val) == 0L) return(out)
-  for (el in val) {
-    u <- .mm_unwrap_val(el)
-    if (is.list(u) && !is.null(names(u))) {
-      v <- if ("variable" %in% names(u)) u$variable
-           else if ("components" %in% names(u)) u$components
-           else if ("value" %in% names(u)) u$value
-           else u
-    } else {
-      v <- u
-    }
-    vs <- as.character(unlist(v, use.names = FALSE))
-    vs <- vs[nzchar(vs)]
-    if (length(vs) > 0L) out <- c(out, vs)
-  }
-  out
+  terms <- jaspNg::jasp_parse_model_terms(raw, include_nuisance = FALSE)
+  if (length(terms) == 0L) return(character(0))
+  vs <- as.character(unlist(terms, use.names = FALSE))
+  vs[!is.na(vs) & nzchar(vs)]
 }
 
 .mm_parse_term_entries <- function(raw) {
-  val <- .mm_unwrap_val(raw)
-  out <- list()
-  if (is.null(val)) return(out)
-  if (is.character(val)) {
-    for (s in val[nzchar(val)]) {
-      comps <- trimws(strsplit(s, "[:*]", perl = TRUE)[[1L]])
-      comps <- comps[nzchar(comps)]
-      if (length(comps) > 0L) out[[length(out) + 1L]] <- comps
-    }
-    return(out)
-  }
-  if (!is.list(val) || length(val) == 0L) return(out)
-  for (el in val) {
-    u <- .mm_unwrap_val(el)
-    if (is.list(u) && !is.null(names(u))) {
-      v <- if ("variable" %in% names(u)) u$variable
-           else if ("components" %in% names(u)) u$components
-           else if ("value" %in% names(u)) u$value
-           else u
-    } else {
-      v <- u
-    }
-    vs <- as.character(unlist(v, use.names = FALSE))
-    vs <- vs[nzchar(vs)]
-    if (length(vs) > 0L) out[[length(out) + 1L]] <- vs
-  }
-  out
+  jaspNg::jasp_parse_model_terms(raw, include_nuisance = FALSE)
 }
 
 .mm_parse_single_var <- function(raw) {
@@ -293,25 +217,26 @@
 }
 
 .mm_parse_random_effects <- function(raw, random_vars, fixed_terms) {
-  val <- .mm_unwrap_val(raw)
+  val <- jaspNg::jasp_unwrap_qml(raw)
   if (is.list(val) && length(val) > 0L) {
     out <- list()
     for (re in val) {
       if (!is.list(re)) next
-      grp <- as.character(.mm_unwrap_val(re$value %||% ""))[1L]
-      if (!nzchar(grp)) next
+      grp <- as.character(jaspNg::jasp_unwrap_qml(re$value %||% ""))[1L]
+      if (is.na(grp) || !nzchar(grp)) next
       corrs <- if (!is.null(re$correlations)) isTRUE(re$correlations) else TRUE
-      comps_raw <- .mm_unwrap_val(re$randomComponents)
+      comps_raw <- jaspNg::jasp_unwrap_qml(re$random_components %||% re$randomComponents)
       comps <- list()
       if (is.list(comps_raw)) {
         for (rc in comps_raw) {
           if (!is.list(rc)) next
-          rv <- as.character(unlist(.mm_unwrap_val(rc$value), use.names = FALSE))
-          rv <- rv[nzchar(rv)]
+          rv <- as.character(unlist(jaspNg::jasp_unwrap_qml(rc$value), use.names = FALSE))
+          rv <- rv[!is.na(rv) & nzchar(rv)]
           if (length(rv) > 0L) {
+            rs_flag <- if (!is.null(rc$random_slopes)) rc$random_slopes else rc$randomSlopes
             comps[[length(comps) + 1L]] <- list(
               value = rv,
-              randomSlopes = if (!is.null(rc$randomSlopes)) isTRUE(rc$randomSlopes) else TRUE
+              randomSlopes = if (!is.null(rs_flag)) isTRUE(rs_flag) else TRUE
             )
           }
         }
@@ -335,7 +260,7 @@
 }
 
 .mm_parse_custom_contrasts <- function(raw) {
-  val <- .mm_unwrap_val(raw)
+  val <- jaspNg::jasp_unwrap_qml(raw)
   if (!is.list(val) || length(val) == 0L) return(list())
   out <- list()
   for (cont in val) {
@@ -525,9 +450,7 @@
 }
 
 .mm_term_disp_from_safe <- function(star_term, safe_to_display, sep = " \u273B ") {
-  parts <- strsplit(star_term, "[*:]")[[1L]]
-  disp <- vapply(parts, function(p) safe_to_display[[p]] %||% p, character(1L))
-  paste(disp, collapse = sep)
+  jaspNg::jasp_format_term(star_term, data = safe_to_display, sep = sep)
 }
 
 .mm_build_model_formula <- function(fixed_terms_safe, include_intercept, random_effects_safe,
@@ -701,6 +624,26 @@
 
   disp <- function(col) tryCatch(data$display_name(col), error = function(e) col)
 
+  # Honor declared QML measurement types (nominal/ordinal vs scale) from fixedVariables
+  var_types <- jaspNg::jasp_qml_type_map(opts, "fixed_variables")
+  for (pc in c(
+    .mm_parse_var_list(opts$plot_horizontal_axis),
+    .mm_parse_var_list(opts$plot_separate_lines),
+    .mm_parse_var_list(opts$plot_separate_plots)
+  )) {
+    if (nzchar(pc) && !nzchar(jaspNg::jasp_safe_lookup(var_types, pc, default = ""))) {
+      var_types[[pc]] <- "nominal"
+    }
+  }
+  is_categorical_col <- function(cn) {
+    if (cn %in% random_vars) return(TRUE)
+    vt <- jaspNg::jasp_safe_lookup(var_types, cn, default = "")
+    if (vt %in% c("nominal", "ordinal")) return(TRUE)
+    if (identical(vt, "scale")) return(FALSE)
+    v <- df[[cn]]
+    is.factor(v) || is.character(v) || is.logical(v)
+  }
+
   # Check zero-variance / single-level variables (excluding dependentAggregation)
   col_opt_name <- function(cn) {
     if (identical(cn, dep_col)) "dependent"
@@ -710,8 +653,8 @@
   check_cols <- setdiff(req_cols, agg_col)
   for (cn in check_cols) {
     v <- df[[cn]]
-    if (is.factor(v) || is.character(v)) {
-      if (length(unique(as.character(v))) < 2L) {
+    if (is_categorical_col(cn)) {
+      if (length(unique(jaspNg::jasp_format_level(v))) < 2L) {
         jaspNg::jasp_validation_error(
           sprintf("Variable '%s' must have at least 2 levels.", disp(cn)),
           option = col_opt_name(cn),
@@ -720,7 +663,7 @@
         )
       }
     } else {
-      vn <- suppressWarnings(as.numeric(v))
+      vn <- if (is.factor(v)) suppressWarnings(as.numeric(as.character(v))) else suppressWarnings(as.numeric(v))
       if (!all(is.finite(vn)) || stats::var(vn) == 0) {
         jaspNg::jasp_validation_error(
           sprintf("Variable '%s' has zero variance.", disp(cn)),
@@ -734,14 +677,14 @@
 
   for (fv in fixed_vars) {
     v <- df[[fv]]
-    if ((is.factor(v) || is.character(v)) && length(unique(as.character(v))) >= nrow(df)) {
+    if (is_categorical_col(fv) && length(unique(jaspNg::jasp_format_level(v))) >= nrow(df)) {
       jaspNg::jasp_validation_error(sprintf(
         "The categorical fixed effect '%s' must have fewer levels than the overall number of observations.", disp(fv)
       ))
     }
   }
   for (rv in random_vars) {
-    if (length(unique(as.character(df[[rv]]))) >= nrow(df)) {
+    if (length(unique(jaspNg::jasp_format_level(df[[rv]]))) >= nrow(df)) {
       jaspNg::jasp_validation_error(sprintf(
         "The random effects grouping factor '%s' must have fewer levels than the overall number of observations.", disp(rv)
       ))
@@ -829,17 +772,23 @@
     oc <- other_cols[i]
     sc <- safe_other[i]
     v  <- df[[oc]]
-    if (oc %in% random_vars && !(oc %in% fixed_vars)) {
-      df_safe[[sc]] <- factor(v)
-    } else if (is.factor(v) || is.character(v) || is.logical(v)) {
-      # Fresh unordered factor with NULL contrasts attribute
-      lvls <- if (is.factor(v)) levels(droplevels(v)) else sort(unique(as.character(v)))
-      df_safe[[sc]] <- factor(as.character(v), levels = lvls)
-    } else if (oc %in% random_vars) {
-      # Grouping factor must always be a factor
-      df_safe[[sc]] <- factor(v)
+    if (is_categorical_col(oc)) {
+      # Fresh unordered factor with NULL contrasts attribute (critical for stanova Pitfall #1)
+      if (is.factor(v)) {
+        lvls <- jaspNg::jasp_factor_levels(v, observed_only = TRUE)
+        df_safe[[sc]] <- factor(as.character(v), levels = lvls)
+      } else {
+        vals_fmt <- jaspNg::jasp_format_level(v)
+        lvls_fmt <- if (is.numeric(v)) {
+          unique(jaspNg::jasp_format_level(sort(unique(v[!is.na(v)]))))
+        } else {
+          jaspNg::jasp_factor_levels(v, observed_only = TRUE)
+        }
+        df_safe[[sc]] <- factor(vals_fmt, levels = lvls_fmt)
+      }
     } else {
-      df_safe[[sc]] <- as.numeric(v)
+      vn <- if (is.factor(v)) suppressWarnings(as.numeric(as.character(v))) else as.numeric(v)
+      df_safe[[sc]] <- vn
       is_num_safe[[sc]] <- TRUE
     }
   }
@@ -904,9 +853,7 @@
 
 .mm_format_effect_term <- function(term_raw, safe_to_display) {
   if (identical(term_raw, "(Intercept)") || identical(term_raw, "Intercept")) return("Intercept")
-  parts <- strsplit(term_raw, ":", fixed = TRUE)[[1L]]
-  disp <- vapply(parts, function(p) jaspNg::jasp_safe_lookup(safe_to_display, p, default = p), character(1L))
-  paste(disp, collapse = " \u273B ")
+  jaspNg::jasp_format_term(term_raw, data = safe_to_display, sep = " \u273B ")
 }
 
 .mm_format_coef_term <- function(coef_raw, safe_vars, safe_to_display) {
@@ -1005,7 +952,7 @@
         jaspNg::jasp_col("var", "Variance", "number")
       ),
       rows      = ve_rows,
-      footnotes = .mm_make_footnotes(interp_note, paste0("ve", gi))
+      footnotes = interp_note
     )
     nodes[[length(nodes) + 1L]] <- ve_node
 
@@ -1027,7 +974,7 @@
         title     = sprintf("%s: Correlation Estimates", grp_disp),
         columns   = ce_cols,
         rows      = ce_rows,
-        footnotes = .mm_make_footnotes(interp_note, paste0("ce", gi))
+        footnotes = interp_note
       )
       nodes[[length(nodes) + 1L]] <- ce_node
     }
@@ -1084,7 +1031,7 @@
 
 .mm_emit_emm_tables <- function(report, emm_res, prep, opts, is_freq, is_glm) {
   if (is.null(emm_res) || is.null(emm_res$emm_df) || nrow(emm_res$emm_df) == 0L) return(invisible(NULL))
-  ci_pct <- round(100 * .mm_norm_ci(opts$marginal_means_ci_level), 1)
+  ci_pct <- round(100 * opts$marginal_means_ci_level, 1)
   ci_ot  <- if (is_freq) sprintf("%s%% CI", ci_pct) else sprintf("%s%% HPD", ci_pct)
   vars   <- emm_res$vars_safe
   edf    <- emm_res$emm_df
@@ -1160,7 +1107,7 @@
     title     = "Estimated Marginal Means",
     columns   = cols,
     rows      = rows,
-    footnotes = .mm_make_footnotes(fns, "emm")
+    footnotes = fns
   )
 
   if (isTRUE(opts$marginal_means_contrast) && !is.null(emm_res$contrast_df) && nrow(emm_res$contrast_df) > 0L) {
@@ -1225,14 +1172,14 @@
       title     = "Contrasts",
       columns   = ccols,
       rows      = crows,
-      footnotes = .mm_make_footnotes(cfns, "emmc")
+      footnotes = cfns
     )
   }
 }
 
 .mm_emit_trends_tables <- function(report, tr_res, prep, opts, is_freq, is_glm) {
   if (is.null(tr_res) || is.null(tr_res$tr_df) || nrow(tr_res$tr_df) == 0L) return(invisible(NULL))
-  ci_pct <- round(100 * .mm_norm_ci(opts$trends_ci_level), 1)
+  ci_pct <- round(100 * opts$trends_ci_level, 1)
   ci_ot  <- if (is_freq) sprintf("%s%% CI", ci_pct) else sprintf("%s%% HPD", ci_pct)
   vars   <- tr_res$vars_safe
   edf    <- tr_res$tr_df
@@ -1309,7 +1256,7 @@
     title     = "Estimated Trends",
     columns   = cols,
     rows      = rows,
-    footnotes = .mm_make_footnotes(fns, "tr")
+    footnotes = fns
   )
 
   if (isTRUE(opts$trends_contrast) && !is.null(tr_res$contrast_df) && nrow(tr_res$contrast_df) > 0L) {
@@ -1365,7 +1312,7 @@
       title     = "Contrasts (Trends)",
       columns   = ccols,
       rows      = crows,
-      footnotes = .mm_make_footnotes(cfns, "trc")
+      footnotes = cfns
     )
   }
 }
@@ -1447,7 +1394,7 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
 
 .mm_summarize_emm_grid <- function(emm, vars_safe, is_num_safe, ci_level,
                                    is_freq, is_glm, df_method = "asymptotic") {
-  ci_lvl <- .mm_norm_ci(ci_level)
+  ci_lvl <- as.numeric(ci_level)[1L]
   tab <- as.data.frame(summary(emm, level = ci_lvl))
 
   if (is_freq) {
@@ -1516,7 +1463,7 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
 
 .mm_summarize_trends_grid <- function(emt, trend_var_safe, is_num_safe, ci_level,
                                       is_freq, is_glm, df_method = "asymptotic") {
-  ci_lvl <- .mm_norm_ci(ci_level)
+  ci_lvl <- as.numeric(ci_level)[1L]
   tab <- as.data.frame(summary(emt, level = ci_lvl))
   tr_idx <- grep("\\.trend$", colnames(tab))[1L]
   mod_cols <- colnames(tab)[seq_len(tr_idx - 1L)]
@@ -1594,7 +1541,7 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
 
 .mm_finalize_contrast_freq_df <- function(raw_df, ci_level, p_adj = NULL) {
   if (is.null(raw_df) || nrow(raw_df) == 0L) return(NULL)
-  ci_lvl <- .mm_norm_ci(ci_level)
+  ci_lvl <- as.numeric(ci_level)[1L]
   q_lo <- stats::qt(0.5 - 0.5 * ci_lvl, df = raw_df$df)
   q_hi <- stats::qt(0.5 + 0.5 * ci_lvl, df = raw_df$df)
   pv <- if (!is.null(p_adj)) stats::p.adjust(raw_df$pval, method = p_adj) else raw_df$pval
@@ -1621,7 +1568,7 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
 
 .mm_summarize_contrast_bayes_obj <- function(ct_obj, cname, ci_level, is_trends = FALSE) {
   if (is.null(ct_obj)) return(NULL)
-  ci_lvl <- .mm_norm_ci(ci_level)
+  ci_lvl <- as.numeric(ci_level)[1L]
   cdf_raw <- as.data.frame(summary(ct_obj, level = ci_lvl))
   list(
     est_name = if (is_trends) "estimate" else colnames(cdf_raw)[ncol(cdf_raw) - 2L],

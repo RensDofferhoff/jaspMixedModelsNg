@@ -681,3 +681,78 @@ test_that("MixedModelsBLMM enforces overridable 25,000-row soft guardrail", {
   expect_equal(lim_nodes[[1L]]$limitInfo$limit, 25000L)
   expect_true(isTRUE(lim_nodes[[1L]]$limitInfo$overridable))
 })
+
+test_that("Consolidated jaspNg/jaspGraphsNg APIs: opt_ci, opt_proportion, jasp_qml_type_map, opt_list randomEffects, and KDE/beeswarm plots", {
+  set.seed(303)
+  df <- data.frame(
+    y   = c(rnorm(20, 5, 1), rnorm(20, 7.5, 1)),
+    arm = rep(c(0L, 1L), each = 20L),
+    grp = factor(rep(paste0("S", 1:10), times = 4L))
+  )
+
+  # 1. jasp_qml_type_map(opts, "fixed_variables") treats integer 0/1 declared "nominal" as factor
+  r_nom <- jaspNg::jasp_test_run(
+    jaspMixedModelsNg::MixedModelsLMM, df,
+    list(
+      dependent = "y",
+      fixedVariables = list(value = list("arm"), types = list("nominal")),
+      randomVariables = list("grp"),
+      fixedEffects = list(list(components = list("arm"))),
+      # randomEffects as a data.frame with nested 1-key randomComponents
+      randomEffects = data.frame(
+        value = "grp",
+        correlations = TRUE,
+        randomComponents = I(list(list(list(value = "Intercept")))),
+        stringsAsFactors = FALSE
+      ),
+      marginalMeansTerms = list("arm"),
+      marginalMeansCiLevel = "90%",
+      plotHorizontalAxis = list("arm"),
+      plotBackgroundData = list("grp"),
+      plotBackgroundElement = "beeswarm",
+      plotTransparency = "70%",
+      plotCiLevel = 90
+    )
+  )
+  jaspNg::expect_valid_document(r_nom$document)
+  emm_rows <- r_nom$table("marginal_means")$rows
+  expect_equal(length(emm_rows), 2L)
+  expect_setequal(vapply(emm_rows, function(x) as.character(x[[1L]]), character(1L)), c("0", "1"))
+
+  # Same integer column declared "scale" stays continuous (3 numeric mean +/- SD EMM rows)
+  r_scl <- jaspNg::jasp_test_run(
+    jaspMixedModelsNg::MixedModelsLMM, df,
+    list(
+      dependent = "y",
+      fixedVariables = list(value = list("arm"), types = list("scale")),
+      randomVariables = list("grp"),
+      fixedEffects = list(list(components = list("arm"))),
+      marginalMeansTerms = list("arm")
+    )
+  )
+  jaspNg::expect_valid_document(r_scl$document)
+  scl_rows <- r_scl$table("marginal_means")$rows
+  expect_equal(length(scl_rows), 3L)
+  expect_true(is.numeric(scl_rows[[1L]][[1L]]))
+
+  # Check that beeswarm plot (jg_beeswarm_offsets) and violin plot (jg_fft_kde) both rendered cleanly
+  nom_plots <- Filter(function(n) identical(n$type, "plot"), r_nom$document$nodes)
+  expect_true(length(nom_plots) >= 1L)
+  r_vio <- jaspNg::jasp_test_run(
+    jaspMixedModelsNg::MixedModelsLMM, df,
+    list(
+      dependent = "y",
+      fixedVariables = list(value = list("arm"), types = list("nominal")),
+      randomVariables = list("grp"),
+      fixedEffects = list(list(components = list("arm"))),
+      plotHorizontalAxis = list("arm"),
+      plotBackgroundData = list("grp"),
+      plotBackgroundElement = "violin",
+      plotTransparency = 70
+    )
+  )
+  jaspNg::expect_valid_document(r_vio$document)
+  vio_plots <- Filter(function(n) identical(n$type, "plot"), r_vio$document$nodes)
+  expect_true(length(vio_plots) >= 1L)
+  expect_true(grepl('"type":"area"', jsonlite::toJSON(vio_plots[[1L]]$spec, auto_unbox = TRUE), fixed = TRUE))
+})
