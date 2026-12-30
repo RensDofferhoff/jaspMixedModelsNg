@@ -85,11 +85,11 @@
         est <- mean(sub$y_val, na.rm = TRUE)
         if (!identical(ci_type, "none") && n > 1L) {
           vals_for_se <- if (identical(ci_type, "within")) sub$y_adj else sub$y_val
-          s <- stats::sd(vals_for_se, na.rm = TRUE) * morey_mult
+          s <- jaspStatsNg::js_safe_std(vals_for_se) * morey_mult
           se <- s / sqrt(n)
-          tc <- stats::qt(0.5 + 0.5 * ci_lvl, df = n - 1L)
-          lo <- est - tc * se
-          hi <- est + tc * se
+          ci <- jaspStatsNg::js_t_ci(est, se, df = n - 1L, ci_level = ci_lvl)
+          lo <- ci[1L]
+          hi <- ci[2L]
         }
       }
 

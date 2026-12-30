@@ -376,7 +376,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
       }
     },
     jasp_validation_error = function(e) {
-      jaspNg::jasp_validation_error(.mm_decode_safe_aliases(conditionMessage(e), prep$safe_to_display))
+      jaspNg::jasp_validation_error(jaspNg::jasp_decode_aliases(conditionMessage(e), prep$safe_to_display))
     }
   )
 

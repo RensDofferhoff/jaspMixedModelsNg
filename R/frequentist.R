@@ -151,13 +151,11 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   model <- tryCatch(
-    {
-      if (identical(test_method, "parametricBootstrap") && isTRUE(set_seed) && !is.null(seed)) {
-        jaspNg::jasp_with_seed(as.integer(seed), fit_fn())
-      } else {
-        fit_fn()
-      }
-    },
+    jaspNg::jasp_with_optional_seed(
+      identical(test_method, "parametricBootstrap") && isTRUE(set_seed),
+      seed,
+      fit_fn()
+    ),
     error = function(e) e
   )
   if (inherits(model, "error")) {
@@ -509,7 +507,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
           link            = lnk_arg
         ),
         jasp_validation_error = function(e) {
-          jaspNg::jasp_validation_error(.mm_decode_safe_aliases(conditionMessage(e), prep$safe_to_display))
+          jaspNg::jasp_validation_error(jaspNg::jasp_decode_aliases(conditionMessage(e), prep$safe_to_display))
         }
       )
     }
@@ -576,7 +574,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
       }
     },
     jasp_validation_error = function(e) {
-      jaspNg::jasp_validation_error(.mm_decode_safe_aliases(conditionMessage(e), prep$safe_to_display))
+      jaspNg::jasp_validation_error(jaspNg::jasp_decode_aliases(conditionMessage(e), prep$safe_to_display))
     }
   )
 
@@ -606,8 +604,8 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     )
     if (is_pb) r$pvalBoot <- ar$pval_boot
     if (isTRUE(opts$vovk_sellke)) {
-      r$vovkSellke <- .mm_vovk_sellke_mpr(ar$pval)
-      if (is_pb) r$pvalBootVS <- .mm_vovk_sellke_mpr(ar$pval_boot)
+      r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(ar$pval)
+      if (is_pb) r$pvalBootVS <- jaspStatsNg::js_vovk_sellke_mpr(ar$pval_boot)
     }
     r
   })
@@ -729,7 +727,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
         r$stat <- as.numeric(mat[i, 3L])
         if (has_p) r$pval <- as.numeric(mat[i, 4L])
       }
-      if (isTRUE(opts$vovk_sellke) && has_p) r$vovkSellke <- .mm_vovk_sellke_mpr(r$pval)
+      if (isTRUE(opts$vovk_sellke) && has_p) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
       r
     })
     fefns <- c(.mm_msg_interpretability(opts$factor_contrast))

@@ -1,10 +1,6 @@
 # Shared helpers, option schemas, D11-safe formula & term builders,
 # and shared EMM / Trends / Variance / Random-Effects formatters for `jaspMixedModelsNg`.
 
-.mm_vovk_sellke_mpr <- function(p) {
-  jaspBayesNg::jb_vovk_sellke_mpr(p)
-}
-
 .mm_is_wholenumber <- function(x, tol = 0.01) {
   abs(x - round(x)) < tol
 }
@@ -403,25 +399,6 @@
   err_msg
 }
 
-.mm_decode_safe_aliases <- function(txt, safe_to_display) {
-  if (!is.character(txt) || length(txt) == 0L || is.null(safe_to_display) || length(safe_to_display) == 0L) {
-    return(txt)
-  }
-  out <- as.character(txt)
-  keys <- names(safe_to_display)
-  keys <- keys[!is.na(keys) & nzchar(keys)]
-  if (length(keys) == 0L) return(out)
-  keys <- keys[order(nchar(keys), decreasing = TRUE)]
-  for (k in keys) {
-    val <- jaspNg::jasp_safe_lookup(safe_to_display, k, default = k)
-    if (!is.character(val) || !nzchar(val) || identical(val, k)) next
-    pat <- paste0("(?<![A-Za-z0-9_])", gsub("([.\\^$|()*+?{\\[\\]\\\\])", "\\\\\\1", k, perl = TRUE), "(?![A-Za-z0-9_])")
-    repl <- gsub("\\\\", "\\\\\\\\", val)
-    out <- gsub(pat, repl, out, perl = TRUE)
-  }
-  out
-}
-
 # ---- Formula & Random Effects Simplification (exact Classic parity, D11-safe) ----
 
 .mm_simplify_terms <- function(terms) {
@@ -663,8 +640,9 @@
         )
       }
     } else {
-      vn <- if (is.factor(v)) suppressWarnings(as.numeric(as.character(v))) else suppressWarnings(as.numeric(v))
-      if (!all(is.finite(vn)) || stats::var(vn) == 0) {
+      vn <- jaspNg::jasp_to_numeric(v)
+      vvar <- jaspStatsNg::js_safe_var(vn, na.rm = FALSE)
+      if (!all(is.finite(vn)) || !is.finite(vvar) || vvar == 0) {
         jaspNg::jasp_validation_error(
           sprintf("Variable '%s' has zero variance.", disp(cn)),
           option = col_opt_name(cn),
@@ -775,8 +753,7 @@
     if (is_categorical_col(oc)) {
       # Fresh unordered factor with NULL contrasts attribute (critical for stanova Pitfall #1)
       if (is.factor(v)) {
-        lvls <- jaspNg::jasp_factor_levels(v, observed_only = TRUE)
-        df_safe[[sc]] <- factor(as.character(v), levels = lvls)
+        df_safe[[sc]] <- jaspNg::jasp_to_factor(v)
       } else {
         vals_fmt <- jaspNg::jasp_format_level(v)
         lvls_fmt <- if (is.numeric(v)) {
@@ -784,11 +761,10 @@
         } else {
           jaspNg::jasp_factor_levels(v, observed_only = TRUE)
         }
-        df_safe[[sc]] <- factor(vals_fmt, levels = lvls_fmt)
+        df_safe[[sc]] <- jaspNg::jasp_to_factor(vals_fmt, levels = lvls_fmt)
       }
     } else {
-      vn <- if (is.factor(v)) suppressWarnings(as.numeric(as.character(v))) else as.numeric(v)
-      df_safe[[sc]] <- vn
+      df_safe[[sc]] <- jaspNg::jasp_to_numeric(v)
       is_num_safe[[sc]] <- TRUE
     }
   }
@@ -1081,7 +1057,7 @@
     if (is_freq && isTRUE(opts$marginal_means_comparison) && !is.null(tdf)) {
       r$stat <- as.numeric(tdf$stat[i])
       r$pval <- as.numeric(tdf$pval[i])
-      if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- .mm_vovk_sellke_mpr(r$pval)
+      if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
     }
     r
   })
@@ -1155,7 +1131,7 @@
       if (is_freq) {
         r$stat <- as.numeric(cdf$stat[i])
         r$pval <- as.numeric(cdf$pval[i])
-        if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- .mm_vovk_sellke_mpr(r$pval)
+        if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
       }
       r
     })
@@ -1230,7 +1206,7 @@
     if (is_freq && isTRUE(opts$trends_comparison) && !is.null(tdf)) {
       r$stat <- as.numeric(tdf$stat[i])
       r$pval <- as.numeric(tdf$pval[i])
-      if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- .mm_vovk_sellke_mpr(r$pval)
+      if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
     }
     r
   })
@@ -1298,7 +1274,7 @@
       if (is_freq) {
         r$stat <- as.numeric(cdf$stat[i])
         r$pval <- as.numeric(cdf$pval[i])
-        if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- .mm_vovk_sellke_mpr(r$pval)
+        if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
       }
       r
     })
@@ -1331,24 +1307,11 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
   c(charToRaw("JCAS1"), as.raw(11L), qs2::qs_serialize(x, compress_level = 3L))
 }
 
+# S4-aware wrapper for lme4 merMod objects (`jasp_strip_model_env` skips S4 slots).
 .mm_strip_mer_env <- function(fm) {
   if (!isS4(fm)) return(jaspNg::jasp_strip_model_env(fm))
-  if ("call" %in% methods::slotNames(fm) && is.call(fm@call) && !is.null(fm@call$formula)) {
-    if (inherits(fm@call$formula, "formula")) {
-      environment(fm@call$formula) <- baseenv()
-    }
-  }
-  if ("frame" %in% methods::slotNames(fm) && is.data.frame(fm@frame)) {
-    mt <- attr(fm@frame, "terms")
-    if (!is.null(mt) && inherits(mt, "terms")) {
-      attr(mt, ".Environment") <- baseenv()
-      attr(fm@frame, "terms") <- mt
-    }
-    mf <- attr(fm@frame, "formula")
-    if (!is.null(mf) && inherits(mf, "formula")) {
-      environment(mf) <- baseenv()
-      attr(fm@frame, "formula") <- mf
-    }
+  for (sn in intersect(methods::slotNames(fm), c("call", "frame"))) {
+    methods::slot(fm, sn) <- jaspNg::jasp_strip_model_env(methods::slot(fm, sn))
   }
   fm
 }
@@ -1544,7 +1507,7 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
   ci_lvl <- as.numeric(ci_level)[1L]
   q_lo <- stats::qt(0.5 - 0.5 * ci_lvl, df = raw_df$df)
   q_hi <- stats::qt(0.5 + 0.5 * ci_lvl, df = raw_df$df)
-  pv <- if (!is.null(p_adj)) stats::p.adjust(raw_df$pval, method = p_adj) else raw_df$pval
+  pv <- if (!is.null(p_adj)) jaspStatsNg::js_p_adjust(raw_df$pval, method = p_adj) else raw_df$pval
   data.frame(
     contrast = raw_df$contrast,
     estimate = raw_df$estimate,
