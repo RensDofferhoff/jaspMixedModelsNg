@@ -6,14 +6,20 @@
 }
 
 .mm_suppress_known_noise <- function(expr) {
-  withCallingHandlers(
-    suppressMessages(expr),
-    warning = function(w) {
-      msg <- conditionMessage(w)
-      if (grepl("nobars|reformulas|contrasts|singular|boundary|converge|divergent|R-hat|ESS|pareto_k|p_waic|Dropping columns|Hessian|unable to evaluate scaled gradient|Model failed to converge|pwrssUpdate|rank deficient|fixed-effect model matrix|gaussian\\(\\) with identity|is\\.na\\(|examine the pairs|effective samples size|increasing adapt_delta", msg, ignore.case = TRUE)) {
-        invokeRestart("muffleWarning")
+  jaspNg::jasp_with_sandbox_guards(
+    withCallingHandlers(
+      suppressMessages(expr),
+      warning = function(w) {
+        msg <- conditionMessage(w)
+        if (grepl("nobars|reformulas|contrasts|singular|boundary|converge|divergent|R-hat|ESS|pareto_k|p_waic|Dropping columns|Hessian|unable to evaluate scaled gradient|Model failed to converge|pwrssUpdate|rank deficient|fixed-effect model matrix|gaussian\\(\\) with identity|is\\.na\\(|examine the pairs|effective samples size|increasing adapt_delta", msg, ignore.case = TRUE)) {
+          invokeRestart("muffleWarning")
+        }
       }
-    }
+    ),
+    single_core       = TRUE,
+    null_device       = TRUE,
+    quiet             = FALSE,
+    suppress_warnings = FALSE
   )
 }
 
@@ -25,8 +31,8 @@
   is_glm  <- kind %in% c("GLMM", "BGLMM")
 
   defs <- list(
-    dependent       = jaspNg::opt_var(default = ""),
-    fixed_variables = jaspNg::opt_vars(default = character(0)),
+    dependent        = jaspNg::opt_var(default = ""),
+    fixed_variables  = jaspNg::opt_vars(default = character(0)),
     random_variables = jaspNg::opt_vars(default = character(0)),
 
     # MixedModelsModel.qml
@@ -142,31 +148,21 @@
     defs$bootstrap_samples <- jaspNg::opt_int(default = 500L, min = 1L, max = 100000L)
     defs$vovk_sellke       <- jaspNg::opt_bool(default = FALSE)
 
+    p_adj_choices <- c("holm", "mvt", "scheffe", "tukey", "none", "bonferroni", "hommel")
     defs$marginal_means_comparison      <- jaspNg::opt_bool(default = FALSE)
     defs$marginal_means_comparison_with <- jaspNg::opt_number(default = 0.0)
-    defs$marginal_means_p_adjustment    <- jaspNg::opt_enum(
-      choices = c("holm", "mvt", "scheffe", "tukey", "none", "bonferroni", "hommel"),
-      default = "holm"
-    )
+    defs$marginal_means_p_adjustment    <- jaspNg::opt_enum(choices = p_adj_choices, default = "holm")
 
     defs$trends_comparison      <- jaspNg::opt_bool(default = FALSE)
     defs$trends_comparison_with <- jaspNg::opt_number(default = 0.0)
-    defs$trends_p_adjustment    <- jaspNg::opt_enum(
-      choices = c("holm", "mvt", "scheffe", "tukey", "none", "bonferroni", "hommel"),
-      default = "holm"
-    )
+    defs$trends_p_adjustment    <- jaspNg::opt_enum(choices = p_adj_choices, default = "holm")
   }
 
   if (kind == "LMM") {
-    defs$marginal_means_df           <- jaspNg::opt_enum(
-      choices = c("asymptotic", "satterthwaite", "kenwardRoger"),
-      default = "asymptotic"
-    )
+    df_choices <- c("asymptotic", "satterthwaite", "kenwardRoger")
+    defs$marginal_means_df           <- jaspNg::opt_enum(choices = df_choices, default = "asymptotic")
     defs$marginal_means_df_estimated <- jaspNg::opt_bool(default = FALSE)
-    defs$trends_df                   <- jaspNg::opt_enum(
-      choices = c("asymptotic", "satterthwaite", "kenwardRoger"),
-      default = "asymptotic"
-    )
+    defs$trends_df                   <- jaspNg::opt_enum(choices = df_choices, default = "asymptotic")
     defs$trends_df_estimated         <- jaspNg::opt_bool(default = FALSE)
   }
 
@@ -192,19 +188,11 @@
 
 # ---- QML option parsing helpers ----
 
-.mm_parse_fixed_terms <- function(raw) {
-  jaspNg::jasp_parse_model_terms(raw, include_nuisance = FALSE)
-}
-
 .mm_parse_var_list <- function(raw) {
   terms <- jaspNg::jasp_parse_model_terms(raw, include_nuisance = FALSE)
   if (length(terms) == 0L) return(character(0))
   vs <- as.character(unlist(terms, use.names = FALSE))
   vs[!is.na(vs) & nzchar(vs)]
-}
-
-.mm_parse_term_entries <- function(raw) {
-  jaspNg::jasp_parse_model_terms(raw, include_nuisance = FALSE)
 }
 
 .mm_parse_single_var <- function(raw) {
@@ -231,7 +219,7 @@
           if (length(rv) > 0L) {
             rs_flag <- if (!is.null(rc$random_slopes)) rc$random_slopes else rc$randomSlopes
             comps[[length(comps) + 1L]] <- list(
-              value = rv,
+              value        = rv,
               randomSlopes = if (!is.null(rs_flag)) isTRUE(rs_flag) else TRUE
             )
           }
@@ -263,13 +251,12 @@
     if (!is.list(cont) || !isTRUE(cont$isContrast)) next
     vals_raw <- cont$values
     if (is.null(vals_raw) || length(vals_raw) == 0L) next
-    w <- suppressWarnings(vapply(vals_raw, function(x) {
-      if (is.numeric(x)) return(as.numeric(x)[1L])
-      s <- trimws(as.character(x)[1L])
-      if (!nzchar(s)) return(0)
-      if (!grepl("^[0-9eE.+*/() -]+$", s)) return(NA_real_)
-      as.numeric(eval(parse(text = s), envir = baseenv()))
-    }, numeric(1L)))
+    w <- vapply(vals_raw, function(x) {
+      tryCatch(
+        jaspNg::jasp_parse_formula_num(x, default = 0.0, name = "contrast"),
+        error = function(e) NA_real_
+      )
+    }, numeric(1L))
     if (anyNA(w) || all(w == 0)) next
     nm <- as.character(cont$name %||% sprintf("Contrast %d", length(out) + 1L))[1L]
     out[[nm]] <- unname(w)
@@ -329,14 +316,14 @@
 .mm_msg_glmm_type <- function(family, link) {
   fam_lbl <- switch(
     family,
-    bernoulli       = "Bernoulli",
-    binomial        = "binomial",
-    gaussian        = "Gaussian",
-    gamma           = "gamma",
-    inverseGaussian = "inverseGaussian",
-    poisson         = "poisson",
+    bernoulli        = "Bernoulli",
+    binomial         = "binomial",
+    gaussian         = "Gaussian",
+    gamma            = "gamma",
+    inverseGaussian  = "inverseGaussian",
+    poisson          = "poisson",
     negativeBinomial = "negative binomial",
-    beta            = "beta",
+    beta             = "beta",
     family
   )
   sprintf("Generalized linear mixed model with %s family and %s link function.", fam_lbl, link)
@@ -426,16 +413,10 @@
   added
 }
 
-.mm_term_disp_from_safe <- function(star_term, safe_to_display, sep = " \u273B ") {
-  jaspNg::jasp_format_term(star_term, data = safe_to_display, sep = sep)
-}
-
 .mm_build_model_formula <- function(fixed_terms_safe, include_intercept, random_effects_safe,
                                     df_safe, safe_to_display) {
-  fe_strs <- vapply(fixed_terms_safe, function(comps) paste(comps, collapse = "*"), character(1L))
-  fe_strs <- .mm_simplify_terms(fe_strs)
-  fe_rhs_vec <- c(if (isTRUE(include_intercept)) "1" else "0", fe_strs)
-  fe_rhs <- paste(fe_rhs_vec, collapse = " + ")
+  fe_strs <- .mm_simplify_terms(vapply(fixed_terms_safe, paste, character(1L), collapse = "*"))
+  fe_rhs  <- paste(c(if (isTRUE(include_intercept)) "1" else "0", fe_strs), collapse = " + ")
 
   re_clauses <- character(0)
   notes <- character(0)
@@ -488,8 +469,7 @@
         tv_p <- strsplit(tv, "*", fixed = TRUE)[[1L]]
         any(vapply(te_parts_list, function(tp) all(tp %in% tv_p), logical(1L)))
       }, logical(1L))
-      removed_all <- temp_vars[!keep]
-      te_to_remove <- unique(removed_all)
+      te_to_remove <- unique(temp_vars[!keep])
       temp_vars <- temp_vars[keep]
     }
 
@@ -497,7 +477,7 @@
     re_terms <- .mm_simplify_terms(temp_vars)
 
     if (!has_int && length(re_terms) == 0L) {
-      removed_disp <- vapply(c(me_to_remove, te_to_remove), .mm_term_disp_from_safe,
+      removed_disp <- vapply(c(me_to_remove, te_to_remove), .mm_format_effect_term,
                              character(1L), safe_to_display = safe_to_display)
       extra <- if (length(removed_disp) > 0L) {
         sprintf(" Note that the following random effects were removed because they could not be estimated from the data: %s.",
@@ -512,15 +492,15 @@
     }
 
     if (length(me_to_remove) > 0L) {
-      disp_m <- vapply(me_to_remove, .mm_term_disp_from_safe, character(1L), safe_to_display = safe_to_display)
+      disp_m <- vapply(me_to_remove, .mm_format_effect_term, character(1L), safe_to_display = safe_to_display)
       notes <- c(notes, .mm_msg_omitted_1(disp_m, grp_disp))
     }
     if (length(te_to_remove) > 0L) {
-      disp_t <- vapply(te_to_remove, .mm_term_disp_from_safe, character(1L), safe_to_display = safe_to_display)
+      disp_t <- vapply(te_to_remove, .mm_format_effect_term, character(1L), safe_to_display = safe_to_display)
       notes <- c(notes, .mm_msg_omitted_2(disp_t, grp_disp))
     }
     if (length(re_added) > 0L) {
-      disp_a <- vapply(re_added, .mm_term_disp_from_safe, character(1L), safe_to_display = safe_to_display)
+      disp_a <- vapply(re_added, .mm_format_effect_term, character(1L), safe_to_display = safe_to_display)
       notes <- c(notes, .mm_msg_added_re(disp_a, grp_disp))
     }
 
@@ -547,7 +527,7 @@
   is_glm  <- kind %in% c("GLMM", "BGLMM")
   is_freq <- kind %in% c("LMM", "GLMM")
 
-  fixed_terms <- .mm_parse_fixed_terms(opts$fixed_effects)
+  fixed_terms <- jaspNg::jasp_parse_model_terms(opts$fixed_effects, include_nuisance = FALSE)
   dep_col     <- opts$dependent
   agg_col     <- if (is_glm) opts$dependent_aggregation else ""
   random_vars <- opts$random_variables
@@ -581,9 +561,9 @@
   fixed_vars <- fixed_vars[nzchar(fixed_vars)]
   req_cols <- unique(c(dep_col, if (nzchar(agg_col)) agg_col, fixed_vars, random_vars))
 
-  raw_df  <- data$select(req_cols)$to_data_frame()
+  raw_df   <- data$select(req_cols)$to_data_frame()
   raw_rids <- tryCatch(as.integer(data$row_ids()), error = function(e) seq_len(nrow(raw_df)))
-  n_total <- nrow(raw_df)
+  n_total  <- nrow(raw_df)
 
   ok <- rep(TRUE, n_total)
   for (cn in req_cols) {
@@ -654,8 +634,7 @@
   }
 
   for (fv in fixed_vars) {
-    v <- df[[fv]]
-    if (is_categorical_col(fv) && length(unique(jaspNg::jasp_format_level(v))) >= nrow(df)) {
+    if (is_categorical_col(fv) && length(unique(jaspNg::jasp_format_level(df[[fv]]))) >= nrow(df)) {
       jaspNg::jasp_validation_error(sprintf(
         "The categorical fixed effect '%s' must have fewer levels than the overall number of observations.", disp(fv)
       ))
@@ -671,22 +650,20 @@
 
   # Family checks & transformations
   binomial_success <- NULL
+  coerce_dep <- function(col_val) {
+    jaspNg::jasp_coerce_numeric(
+      col_val,
+      label     = disp(dep_col),
+      allow_na  = FALSE,
+      allow_inf = FALSE,
+      option    = "dependent"
+    )
+  }
+
   if (is_glm) {
     fam_txt <- sub("\\.$", "", .mm_msg_glmm_type(opts$family, opts$link))
     y_col <- df[[dep_col]]
-    if (opts$family %in% c("gamma", "inverseGaussian")) {
-      y_num <- as.numeric(y_col)
-      if (any(y_num <= 0)) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is positive.", fam_txt))
-      }
-      df[[dep_col]] <- y_num
-    } else if (opts$family %in% c("negativeBinomial", "poisson")) {
-      y_num <- as.numeric(y_col)
-      if (any(y_num < 0) || any(!.mm_is_wholenumber(y_num))) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is an integer.", fam_txt))
-      }
-      df[[dep_col]] <- y_num
-    } else if (identical(opts$family, "bernoulli")) {
+    if (identical(opts$family, "bernoulli")) {
       u_lvls <- sort(unique(y_col))
       if (length(u_lvls) != 2L) {
         jaspNg::jasp_validation_error(
@@ -697,40 +674,52 @@
       }
       binomial_success <- as.character(u_lvls[2L])
       df[[dep_col]] <- as.numeric(as.character(y_col) == binomial_success)
-    } else if (identical(opts$family, "binomial")) {
-      w_num <- as.numeric(df[[agg_col]])
-      y_num <- as.numeric(y_col)
-      if (any(w_num <= 0) || any(!.mm_is_wholenumber(w_num))) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the number of trials variable is a positive integer.", fam_txt))
-      }
-      if (all(.mm_is_wholenumber(y_num))) {
-        if (any(y_num > w_num)) {
-          jaspNg::jasp_validation_error(sprintf("%s requires that the number of successes is lower than the number of trials.", fam_txt))
-        }
-        y_num <- y_num / w_num
-      }
-      if (any(y_num < 0 | y_num > 1)) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is between 0 and 1.", fam_txt))
-      }
-      if (any(!.mm_is_wholenumber(y_num * w_num))) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is either the number or proportion of successes out of the number of trials.", fam_txt))
-      }
-      df[[dep_col]] <- y_num
-      df[[agg_col]] <- w_num
-    } else if (identical(opts$family, "beta")) {
-      y_num <- as.numeric(y_col)
-      if (any(y_num <= 0 | y_num >= 1)) {
-        jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is strictly between 0 and 1.", fam_txt))
-      }
-      df[[dep_col]] <- y_num
     } else {
-      df[[dep_col]] <- as.numeric(y_col)
+      y_num <- coerce_dep(y_col)
+      if (opts$family %in% c("gamma", "inverseGaussian")) {
+        if (any(y_num <= 0)) {
+          jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is positive.", fam_txt))
+        }
+      } else if (opts$family %in% c("negativeBinomial", "poisson")) {
+        if (any(y_num < 0) || any(!.mm_is_wholenumber(y_num))) {
+          jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is an integer.", fam_txt))
+        }
+      } else if (identical(opts$family, "binomial")) {
+        w_num <- jaspNg::jasp_coerce_numeric(
+          df[[agg_col]],
+          label     = disp(agg_col),
+          allow_na  = FALSE,
+          allow_inf = FALSE,
+          option    = "dependentAggregation"
+        )
+        if (any(w_num <= 0) || any(!.mm_is_wholenumber(w_num))) {
+          jaspNg::jasp_validation_error(sprintf("%s requires that the number of trials variable is a positive integer.", fam_txt))
+        }
+        if (all(.mm_is_wholenumber(y_num))) {
+          if (any(y_num > w_num)) {
+            jaspNg::jasp_validation_error(sprintf("%s requires that the number of successes is lower than the number of trials.", fam_txt))
+          }
+          y_num <- y_num / w_num
+        }
+        if (any(y_num < 0 | y_num > 1)) {
+          jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is between 0 and 1.", fam_txt))
+        }
+        if (any(!.mm_is_wholenumber(y_num * w_num))) {
+          jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is either the number or proportion of successes out of the number of trials.", fam_txt))
+        }
+        df[[agg_col]] <- w_num
+      } else if (identical(opts$family, "beta")) {
+        if (any(y_num <= 0 | y_num >= 1)) {
+          jaspNg::jasp_validation_error(sprintf("%s requires that the dependent variable is strictly between 0 and 1.", fam_txt))
+        }
+      }
+      df[[dep_col]] <- y_num
     }
   } else {
-    df[[dep_col]] <- as.numeric(df[[dep_col]])
+    df[[dep_col]] <- coerce_dep(df[[dep_col]])
   }
 
-  # Build short ASCII safe variable aliases to completely protect afex/lme4/stanova/emmeans from D11 tokens
+  # Short zero-padded ASCII aliases protect afex/lme4/stanova/emmeans from D11 tokens
   other_cols <- setdiff(req_cols, c(dep_col, if (nzchar(agg_col)) agg_col))
   safe_other <- if (length(other_cols) > 0L) sprintf("v%02d", seq_along(other_cols)) else character(0)
   orig_to_safe <- c(
@@ -741,7 +730,7 @@
   safe_to_orig    <- stats::setNames(names(orig_to_safe), unname(orig_to_safe))
   safe_to_display <- stats::setNames(vapply(names(orig_to_safe), disp, character(1L)), unname(orig_to_safe))
 
-  # Construct df_safe with fresh factors (NULL contrasts attribute — critical for stanova Pitfall #1!)
+  # Construct df_safe with fresh factors (NULL contrasts attribute — critical for stanova Pitfall #1)
   df_safe <- data.frame(y = df[[dep_col]], stringsAsFactors = FALSE)
   if (nzchar(agg_col)) df_safe$w <- as.numeric(df[[agg_col]])
 
@@ -751,7 +740,6 @@
     sc <- safe_other[i]
     v  <- df[[oc]]
     if (is_categorical_col(oc)) {
-      # Fresh unordered factor with NULL contrasts attribute (critical for stanova Pitfall #1)
       if (is.factor(v)) {
         df_safe[[sc]] <- jaspNg::jasp_to_factor(v)
       } else {
@@ -770,10 +758,9 @@
   }
 
   # Map fixed_terms & random_effects to safe names
-  fixed_terms_safe <- lapply(fixed_terms, function(comps) {
+  fixed_terms_safe <- Filter(function(x) length(x) > 0L, lapply(fixed_terms, function(comps) {
     unname(orig_to_safe[comps[comps %in% names(orig_to_safe)]])
-  })
-  fixed_terms_safe <- Filter(function(x) length(x) > 0L, fixed_terms_safe)
+  }))
 
   raw_re <- .mm_parse_random_effects(opts$random_effects, random_vars, fixed_terms)
   random_effects_safe <- list()
@@ -808,20 +795,88 @@
   )
 
   list(
-    ready               = TRUE,
-    df_safe             = df_safe,
-    rids                = as.integer(rids),
-    n_missing           = as.integer(n_missing),
-    binomial_success    = binomial_success,
-    orig_to_safe        = orig_to_safe,
-    safe_to_orig        = safe_to_orig,
-    safe_to_display     = safe_to_display,
-    is_num_safe         = is_num_safe,
-    fixed_vars_safe     = unname(orig_to_safe[fixed_vars[fixed_vars %in% names(orig_to_safe)]]),
-    random_vars_safe    = unname(orig_to_safe[random_vars[random_vars %in% names(orig_to_safe)]]),
-    fixed_terms_safe    = fixed_terms_safe,
-    formula_str         = built$formula_str,
-    formula_notes       = built$notes
+    ready            = TRUE,
+    df_safe          = df_safe,
+    rids             = as.integer(rids),
+    n_missing        = as.integer(n_missing),
+    binomial_success = binomial_success,
+    orig_to_safe     = orig_to_safe,
+    safe_to_orig     = safe_to_orig,
+    safe_to_display  = safe_to_display,
+    is_num_safe      = is_num_safe,
+    fixed_vars_safe  = unname(orig_to_safe[fixed_vars[fixed_vars %in% names(orig_to_safe)]]),
+    random_vars_safe = unname(orig_to_safe[random_vars[random_vars %in% names(orig_to_safe)]]),
+    fixed_terms_safe = fixed_terms_safe,
+    formula_str      = built$formula_str,
+    formula_notes    = built$notes
+  )
+}
+
+# ---- Shared Scaling, Family, Plot-Var, and Model Extraction Helpers ----
+
+.mm_compute_y_scale <- function(df_safe, formula_str, is_gauss_id) {
+  if (!isTRUE(is_gauss_id)) return(list(df = df_safe, y_scale = 1.0))
+  dep_col <- trimws(strsplit(formula_str, "~", fixed = TRUE)[[1L]][1L])
+  if (dep_col %in% names(df_safe) && is.numeric(df_safe[[dep_col]])) {
+    y_raw <- as.numeric(df_safe[[dep_col]])
+    y_spread <- max(abs(y_raw - jaspStatsNg::js_safe_mean(y_raw)))
+    if (is.finite(y_spread) && y_spread > 0 && (y_spread < 1e-3 || y_spread > 1e3)) {
+      df_safe[[dep_col]] <- y_raw / y_spread
+      return(list(df = df_safe, y_scale = y_spread))
+    }
+  }
+  list(df = df_safe, y_scale = 1.0)
+}
+
+.mm_extract_vc_ranef <- function(vc_raw, re_raw, res_sigma_raw, y_scale = 1.0) {
+  var_corr <- lapply(seq_along(vc_raw), function(gi) {
+    tv <- vc_raw[[gi]]
+    list(
+      group  = names(vc_raw)[gi],
+      stddev = attr(tv, "stddev") * y_scale,
+      corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
+    )
+  })
+  res_sigma <- if (is.finite(res_sigma_raw)) as.numeric(res_sigma_raw) * y_scale else NA_real_
+  ranef_list <- lapply(seq_along(re_raw), function(gi) {
+    rdf <- as.data.frame(re_raw[[gi]])
+    if (y_scale != 1.0) {
+      for (ci in seq_along(rdf)) {
+        if (is.numeric(rdf[[ci]])) rdf[[ci]] <- rdf[[ci]] * y_scale
+      }
+    }
+    list(group = names(re_raw)[gi], df = rdf)
+  })
+  list(var_corr = var_corr, res_sigma = res_sigma, ranef_list = ranef_list)
+}
+
+.mm_compute_plot_vars <- function(opts, prep) {
+  x_orig <- .mm_parse_var_list(opts$plot_horizontal_axis)
+  plot_vars_safe <- character(0)
+  need_plot_emm <- FALSE
+  if (length(x_orig) > 0L) {
+    t_orig <- .mm_parse_var_list(opts$plot_separate_lines)
+    p_orig <- .mm_parse_var_list(opts$plot_separate_plots)
+    plot_vars_safe <- unique(unname(prep$orig_to_safe[c(x_orig, t_orig, p_orig)]))
+    plot_vars_safe <- plot_vars_safe[!is.na(plot_vars_safe)]
+    has_cont_plot <- any(vapply(plot_vars_safe, function(v) isTRUE(prep$is_num_safe[[v]]), logical(1L)))
+    need_plot_emm <- (opts$plot_ci_type %in% c("model", "none")) && length(plot_vars_safe) > 0L && !has_cont_plot
+  }
+  list(x_orig = x_orig, plot_vars_safe = plot_vars_safe, need_plot_emm = need_plot_emm)
+}
+
+.mm_build_r_family <- function(family, link) {
+  switch(
+    family,
+    negativeBinomial = rstanarm::neg_binomial_2(link = link),
+    beta             = mgcv::betar(link = link),
+    bernoulli        = stats::binomial(link = link),
+    binomial         = stats::binomial(link = link),
+    gaussian         = stats::gaussian(link = link),
+    gamma            = stats::Gamma(link = link),
+    inverseGaussian  = stats::inverse.gaussian(link = link),
+    poisson          = stats::poisson(link = link),
+    jaspNg::jasp_validation_error(sprintf("Unsupported family '%s'.", family))
   )
 }
 
@@ -837,7 +892,6 @@
   # Decode afex::mixed(..., expand_re = TRUE) synthetic names: re1.v021 -> v021, re1.v011_by_v021 -> v011:v021
   cleaned_raw <- sub("^re[0-9]+\\.", "", as.character(coef_raw))
   cleaned_raw <- gsub("_by_", ":", cleaned_raw, fixed = TRUE)
-  # Sort longest safe variable key first to prevent prefix collisions
   ord_vars <- safe_vars[order(nchar(safe_vars), decreasing = TRUE)]
   parts <- strsplit(cleaned_raw, ":", fixed = TRUE)[[1L]]
   formatted <- vapply(parts, function(p) {
@@ -878,27 +932,26 @@
   paste(out_parts, collapse = " \u273B ")
 }
 
-# ---- Shared R Family Builder ----
+# ---- Shared Sample Sizes, Variance/Correlation, and Random Effects Emitters ----
 
-.mm_build_r_family <- function(family, link) {
-  if (identical(family, "negativeBinomial")) {
-    return(rstanarm::neg_binomial_2(link = link))
+.mm_build_sample_sizes_table <- function(nobs, ngrps, safe_to_display) {
+  sz_cols <- list(jaspNg::jasp_col("observations", "Observations", "int"))
+  sz_row  <- list(observations = jaspNg::jasp_cell_int(nobs))
+  grp_names <- names(ngrps)
+  for (gi in seq_along(grp_names)) {
+    gn <- grp_names[gi]
+    g_disp <- safe_to_display[[gn]] %||% gn
+    ckey <- paste0("grp_", gi)
+    sz_cols[[length(sz_cols) + 1L]] <- jaspNg::jasp_col(ckey, g_disp, "int", overtitle = "Levels of RE grouping factors")
+    sz_row[[ckey]] <- jaspNg::jasp_cell_int(ngrps[[gn]])
   }
-  if (identical(family, "beta")) {
-    return(do.call(mgcv::betar, list(link = link)))
-  }
-  r_fam <- switch(
-    family,
-    bernoulli       = "binomial",
-    gamma           = "Gamma",
-    inverseGaussian = "inverse.gaussian",
-    family
+  jaspNg::jasp_report()$table(
+    id      = "fit_summary/sample_sizes",
+    title   = "Sample sizes",
+    columns = sz_cols,
+    rows    = list(sz_row)
   )
-  fn <- utils::getFromNamespace(r_fam, "stats")
-  do.call(fn, list(link = link))
 }
-
-# ---- Shared Variance/Correlation & Random Effects Table Emitters ----
 
 .mm_emit_variance_tables <- function(report, var_corr_list, res_sigma,
                                      safe_vars, safe_to_display,
@@ -914,12 +967,12 @@
 
     ve_rows <- lapply(seq_along(sds), function(i) {
       list(
-        variable = term_names[i],
-        std      = as.numeric(sds[i]),
-        var      = as.numeric(sds[i]^2)
+        variable = jaspNg::jasp_cell_str(term_names[i], default = ""),
+        std      = jaspNg::jasp_cell_num(sds[i]),
+        var      = jaspNg::jasp_cell_num(sds[i]^2)
       )
     })
-    ve_node <- jaspNg::jasp_report()$table(
+    nodes[[length(nodes) + 1L]] <- jaspNg::jasp_report()$table(
       id        = paste0("variance_components/ve_", gi),
       title     = sprintf("%s: Variance Estimates", grp_disp),
       columns   = list(
@@ -930,7 +983,6 @@
       rows      = ve_rows,
       footnotes = interp_note
     )
-    nodes[[length(nodes) + 1L]] <- ve_node
 
     if (length(sds) > 1L && !is.null(vc$corr)) {
       cmat <- vc$corr
@@ -939,34 +991,32 @@
         lapply(seq_len(ncol(cmat)), function(j) jaspNg::jasp_col(paste0("v", j), term_names[j], "number"))
       )
       ce_rows <- lapply(seq_len(nrow(cmat)), function(i) {
-        r <- list(variable = term_names[i])
+        r <- list(variable = jaspNg::jasp_cell_str(term_names[i], default = ""))
         for (j in seq_len(ncol(cmat))) {
-          r[[paste0("v", j)]] <- if (j <= i) as.numeric(cmat[i, j]) else NULL
+          r[[paste0("v", j)]] <- if (j <= i) jaspNg::jasp_cell_num(cmat[i, j]) else NULL
         }
         r
       })
-      ce_node <- jaspNg::jasp_report()$table(
+      nodes[[length(nodes) + 1L]] <- jaspNg::jasp_report()$table(
         id        = paste0("variance_components/ce_", gi),
         title     = sprintf("%s: Correlation Estimates", grp_disp),
         columns   = ce_cols,
         rows      = ce_rows,
         footnotes = interp_note
       )
-      nodes[[length(nodes) + 1L]] <- ce_node
     }
   }
 
   if (isTRUE(include_residual) && is.finite(res_sigma)) {
-    res_node <- jaspNg::jasp_report()$table(
+    nodes[[length(nodes) + 1L]] <- jaspNg::jasp_report()$table(
       id      = "variance_components/residual",
       title   = "Residual Variance Estimates",
       columns = list(
         jaspNg::jasp_col("std", "Std. Deviation", "number"),
         jaspNg::jasp_col("var", "Variance", "number")
       ),
-      rows    = list(list(std = as.numeric(res_sigma), var = as.numeric(res_sigma^2)))
+      rows    = list(list(std = jaspNg::jasp_cell_num(res_sigma), var = jaspNg::jasp_cell_num(res_sigma^2)))
     )
-    nodes[[length(nodes) + 1L]] <- res_node
   }
 
   if (length(nodes) > 0L) {
@@ -989,8 +1039,8 @@
       lapply(seq_len(ncol(df_re)), function(j) jaspNg::jasp_col(paste0("col", j), col_lbls[j], "number"))
     )
     rows <- lapply(seq_len(nrow(df_re)), function(r) {
-      obj <- list(level = rownames(df_re)[r])
-      for (j in seq_len(ncol(df_re))) obj[[paste0("col", j)]] <- as.numeric(df_re[r, j])
+      obj <- list(level = jaspNg::jasp_cell_str(rownames(df_re)[r], default = ""))
+      for (j in seq_len(ncol(df_re))) obj[[paste0("col", j)]] <- jaspNg::jasp_cell_num(df_re[r, j])
       obj
     })
     nodes[[length(nodes) + 1L]] <- jaspNg::jasp_report()$table(
@@ -1005,95 +1055,111 @@
 
 # ---- Shared EMM & Trends Result Table Emitters ----
 
-.mm_emit_emm_tables <- function(report, emm_res, prep, opts, is_freq, is_glm) {
-  if (is.null(emm_res) || is.null(emm_res$emm_df) || nrow(emm_res$emm_df) == 0L) return(invisible(NULL))
-  ci_pct <- round(100 * opts$marginal_means_ci_level, 1)
+.mm_emit_grid_and_contrast_tables <- function(report, res, grid_df, prep, opts,
+                                              is_freq, is_glm, is_trends) {
+  if (is.null(res) || is.null(grid_df) || nrow(grid_df) == 0L) return(invisible(NULL))
+
+  ci_level     <- if (is_trends) opts$trends_ci_level else opts$marginal_means_ci_level
+  has_contrast <- isTRUE(if (is_trends) opts$trends_contrast else opts$marginal_means_contrast)
+  df_opt       <- if (!is_glm && is_freq) (if (is_trends) opts$trends_df else opts$marginal_means_df) else "asymptotic"
+  do_comp      <- is_freq && isTRUE(if (is_trends) opts$trends_comparison else opts$marginal_means_comparison)
+  comp_with    <- if (is_freq) (if (is_trends) opts$trends_comparison_with else opts$marginal_means_comparison_with) else 0
+  p_adj        <- if (is_freq) (if (is_trends) opts$trends_p_adjustment else opts$marginal_means_p_adjustment) else "none"
+  use_vsmpr    <- is_freq && isTRUE(opts$vovk_sellke)
+  show_df      <- is_freq && !is_glm && !identical(df_opt, "asymptotic")
+
+  ci_pct <- round(100 * ci_level, 1)
   ci_ot  <- if (is_freq) sprintf("%s%% CI", ci_pct) else sprintf("%s%% HPD", ci_pct)
-  vars   <- emm_res$vars_safe
-  edf    <- emm_res$emm_df
-  tdf    <- emm_res$test_df
+  vars   <- res$vars_safe
+  tdf    <- res$test_df
+
+  val_key   <- if (is_trends) "slope" else "estimate"
+  val_title <- if (is_trends) {
+    tr_lbl <- prep$safe_to_display[[res$trend_var_safe]] %||% res$trend_var_safe
+    sprintf("%s (slope)", tr_lbl)
+  } else if (is_freq) "Estimate" else "Median"
 
   cols <- list()
-  if (isTRUE(opts$marginal_means_contrast)) {
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("number", "Row", "int")
-  }
+  if (has_contrast) cols[[length(cols) + 1L]] <- jaspNg::jasp_col("number", "Row", "int")
   for (v in vars) {
     v_lbl <- prep$safe_to_display[[v]] %||% v
     v_typ <- if (isTRUE(prep$is_num_safe[[v]])) "number" else "string"
     cols[[length(cols) + 1L]] <- jaspNg::jasp_col(v, v_lbl, v_typ)
   }
-  cols[[length(cols) + 1L]] <- jaspNg::jasp_col("estimate", if (is_freq) "Estimate" else "Median", "number")
+  cols[[length(cols) + 1L]] <- jaspNg::jasp_col(val_key, val_title, "number")
   if (is_freq) {
     cols[[length(cols) + 1L]] <- jaspNg::jasp_col("se", "SE", "number")
-    if (!is_glm && !identical(opts$marginal_means_df, "asymptotic")) {
-      cols[[length(cols) + 1L]] <- jaspNg::jasp_col("df", "df", "number")
-    }
+    if (show_df) cols[[length(cols) + 1L]] <- jaspNg::jasp_col("df", "df", "number")
   }
-  cols[[length(cols) + 1L]] <- jaspNg::jasp_col("lowerCI", "Lower", "number", overtitle = ci_ot)
-  cols[[length(cols) + 1L]] <- jaspNg::jasp_col("upperCI", "Upper", "number", overtitle = ci_ot)
-
-  if (is_freq && isTRUE(opts$marginal_means_comparison) && !is.null(tdf)) {
-    stat_title <- if (emm_res$stat_is_t) "t" else "z"
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("stat", stat_title, "number")
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("pval", "p", "pvalue")
-    if (isTRUE(opts$vovk_sellke)) {
-      cols[[length(cols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
-    }
+  cols <- c(cols, list(
+    jaspNg::jasp_col("lowerCI", "Lower", "number", overtitle = ci_ot),
+    jaspNg::jasp_col("upperCI", "Upper", "number", overtitle = ci_ot)
+  ))
+  if (do_comp && !is.null(tdf)) {
+    cols <- c(cols, list(
+      jaspNg::jasp_col("stat", if (res$stat_is_t) "t" else "z", "number"),
+      jaspNg::jasp_col("pval", "p", "pvalue")
+    ))
+    if (use_vsmpr) cols[[length(cols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
   }
 
-  rows <- lapply(seq_len(nrow(edf)), function(i) {
+  rows <- lapply(seq_len(nrow(grid_df)), function(i) {
     r <- list()
-    if (isTRUE(opts$marginal_means_contrast)) r$number <- as.integer(i)
+    if (has_contrast) r$number <- jaspNg::jasp_cell_int(i)
     for (v in vars) {
-      r[[v]] <- if (isTRUE(prep$is_num_safe[[v]])) as.numeric(edf[[v]][i]) else as.character(edf[[v]][i])
+      r[[v]] <- if (isTRUE(prep$is_num_safe[[v]])) {
+        jaspNg::jasp_cell_num(grid_df[[v]][i])
+      } else {
+        jaspNg::jasp_cell_str(grid_df[[v]][i], default = "")
+      }
     }
-    r$estimate <- as.numeric(edf$estimate[i])
+    r[[val_key]] <- jaspNg::jasp_cell_num(grid_df[[val_key]][i])
     if (is_freq) {
-      r$se <- as.numeric(edf$SE[i])
-      if (!is_glm && !identical(opts$marginal_means_df, "asymptotic")) r$df <- as.numeric(edf$df[i])
+      r$se <- jaspNg::jasp_cell_num(grid_df$SE[i])
+      if (show_df) r$df <- jaspNg::jasp_cell_num(grid_df$df[i])
     }
-    r$lowerCI <- as.numeric(edf$lower[i])
-    r$upperCI <- as.numeric(edf$upper[i])
-    if (is_freq && isTRUE(opts$marginal_means_comparison) && !is.null(tdf)) {
-      r$stat <- as.numeric(tdf$stat[i])
-      r$pval <- as.numeric(tdf$pval[i])
-      if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
+    r$lowerCI <- jaspNg::jasp_cell_num(grid_df$lower[i])
+    r$upperCI <- jaspNg::jasp_cell_num(grid_df$upper[i])
+    if (do_comp && !is.null(tdf)) {
+      r$stat <- jaspNg::jasp_cell_num(tdf$stat[i])
+      r$pval <- jaspNg::jasp_cell_num(tdf$pval[i])
+      if (use_vsmpr) r$vovkSellke <- jaspNg::jasp_cell_num(jaspStatsNg::js_vovk_sellke_mpr(tdf$pval[i]))
     }
     r
   })
 
   fns <- character(0)
-  if (length(emm_res$avgd_over) > 0L) {
-    ao_disp <- vapply(emm_res$avgd_over, function(a) prep$safe_to_display[[a]] %||% a, character(1L))
+  if (length(res$avgd_over) > 0L) {
+    ao_disp <- vapply(res$avgd_over, function(a) prep$safe_to_display[[a]] %||% a, character(1L))
     fns <- c(fns, sprintf("Results are averaged over the levels of: %s.", paste(ao_disp, collapse = ", ")))
   }
-  if (isTRUE(emm_res$df_disabled)) {
+  if (isTRUE(res$df_disabled)) {
     fns <- c(fns, "Estimation of degrees of freedom disabled (i.e., asymptotic results shown), because the number of observations is large. To force estimation, check corresponding option.")
   }
   if (is_glm) {
-    fns <- c(fns, if (isTRUE(opts$marginal_means_response)) "Results are on the response scale." else "Results are not on the response scale and might be misleading.")
+    on_resp <- !is_trends && isTRUE(opts$marginal_means_response)
+    fns <- c(fns, if (on_resp) "Results are on the response scale." else "Results are not on the response scale and might be misleading.")
   }
-  if (is_freq && isTRUE(opts$marginal_means_comparison)) {
-    fns <- c(fns, sprintf("P-values correspond to test of null hypothesis against %s.", opts$marginal_means_comparison_with))
-    if (isTRUE(opts$vovk_sellke)) fns <- c(fns, .mm_msg_vovk_sellke())
+  if (do_comp) {
+    fns <- c(fns, sprintf("P-values correspond to test of null hypothesis against %s.", comp_with))
+    if (use_vsmpr) fns <- c(fns, .mm_msg_vovk_sellke())
   }
 
   report$table(
-    id        = "marginal_means",
-    title     = "Estimated Marginal Means",
+    id        = if (is_trends) "trends" else "marginal_means",
+    title     = if (is_trends) "Estimated Trends" else "Estimated Marginal Means",
     columns   = cols,
     rows      = rows,
     footnotes = fns
   )
 
-  if (isTRUE(opts$marginal_means_contrast) && !is.null(emm_res$contrast_df) && nrow(emm_res$contrast_df) > 0L) {
-    cdf <- emm_res$contrast_df
-    est_lbl <- switch(
-      emm_res$contrast_est_name %||% "estimate",
-      odds.ratio = "Odds Ratio",
-      ratio      = "Ratio",
+  if (has_contrast && !is.null(res$contrast_df) && nrow(res$contrast_df) > 0L) {
+    cdf <- res$contrast_df
+    est_lbl <- if (is_trends) {
       "Estimate"
-    )
+    } else {
+      switch(res$contrast_est_name %||% "estimate", odds.ratio = "Odds Ratio", ratio = "Ratio", "Estimate")
+    }
     ccols <- list(
       jaspNg::jasp_col("contrast", "", "string"),
       jaspNg::jasp_col("estimate", est_lbl, "number")
@@ -1110,42 +1176,40 @@
     ))
     if (is_freq) {
       ccols <- c(ccols, list(
-        jaspNg::jasp_col("stat", if (isTRUE(emm_res$contrast_stat_is_t)) "t" else "z", "number"),
+        jaspNg::jasp_col("stat", if (isTRUE(res$contrast_stat_is_t)) "t" else "z", "number"),
         jaspNg::jasp_col("pval", "p", "pvalue")
       ))
-      if (isTRUE(opts$vovk_sellke)) {
-        ccols[[length(ccols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
-      }
+      if (use_vsmpr) ccols[[length(ccols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
     }
     crows <- lapply(seq_len(nrow(cdf)), function(i) {
       r <- list(
-        contrast = as.character(cdf$contrast[i]),
-        estimate = as.numeric(cdf$estimate[i])
+        contrast = jaspNg::jasp_cell_str(cdf$contrast[i], default = ""),
+        estimate = jaspNg::jasp_cell_num(cdf$estimate[i])
       )
       if (is_freq) {
-        r$se <- as.numeric(cdf$SE[i])
-        r$df <- as.numeric(cdf$df[i])
+        r$se <- jaspNg::jasp_cell_num(cdf$SE[i])
+        r$df <- jaspNg::jasp_cell_num(cdf$df[i])
       }
-      r$lowerCI <- as.numeric(cdf$lower[i])
-      r$upperCI <- as.numeric(cdf$upper[i])
+      r$lowerCI <- jaspNg::jasp_cell_num(cdf$lower[i])
+      r$upperCI <- jaspNg::jasp_cell_num(cdf$upper[i])
       if (is_freq) {
-        r$stat <- as.numeric(cdf$stat[i])
-        r$pval <- as.numeric(cdf$pval[i])
-        if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
+        r$stat <- jaspNg::jasp_cell_num(cdf$stat[i])
+        r$pval <- jaspNg::jasp_cell_num(cdf$pval[i])
+        if (use_vsmpr) r$vovkSellke <- jaspNg::jasp_cell_num(jaspStatsNg::js_vovk_sellke_mpr(cdf$pval[i]))
       }
       r
     })
     cfns <- character(0)
     if (is_freq) {
-      cfns <- c(cfns, .mm_msg_p_adj(opts$marginal_means_p_adjustment))
-      if (isTRUE(opts$vovk_sellke)) cfns <- c(cfns, .mm_msg_vovk_sellke())
+      cfns <- c(cfns, .mm_msg_p_adj(p_adj))
+      if (use_vsmpr) cfns <- c(cfns, .mm_msg_vovk_sellke())
     }
-    if (is_glm) {
+    if (!is_trends && is_glm) {
       cfns <- c(cfns, if (isTRUE(opts$marginal_means_response)) "Results are on the response scale." else "Results are not on the response scale and might be misleading.")
     }
     report$table(
-      id        = "contrasts_means",
-      title     = "Contrasts",
+      id        = if (is_trends) "contrasts_trends" else "contrasts_means",
+      title     = if (is_trends) "Contrasts (Trends)" else "Contrasts",
       columns   = ccols,
       rows      = crows,
       footnotes = cfns
@@ -1153,144 +1217,14 @@
   }
 }
 
+.mm_emit_emm_tables <- function(report, emm_res, prep, opts, is_freq, is_glm) {
+  .mm_emit_grid_and_contrast_tables(report, emm_res, emm_res$emm_df, prep, opts,
+                                    is_freq = is_freq, is_glm = is_glm, is_trends = FALSE)
+}
+
 .mm_emit_trends_tables <- function(report, tr_res, prep, opts, is_freq, is_glm) {
-  if (is.null(tr_res) || is.null(tr_res$tr_df) || nrow(tr_res$tr_df) == 0L) return(invisible(NULL))
-  ci_pct <- round(100 * opts$trends_ci_level, 1)
-  ci_ot  <- if (is_freq) sprintf("%s%% CI", ci_pct) else sprintf("%s%% HPD", ci_pct)
-  vars   <- tr_res$vars_safe
-  edf    <- tr_res$tr_df
-  tdf    <- tr_res$test_df
-  tr_lbl <- prep$safe_to_display[[tr_res$trend_var_safe]] %||% tr_res$trend_var_safe
-
-  cols <- list()
-  if (isTRUE(opts$trends_contrast)) {
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("number", "Row", "int")
-  }
-  for (v in vars) {
-    v_lbl <- prep$safe_to_display[[v]] %||% v
-    v_typ <- if (isTRUE(prep$is_num_safe[[v]])) "number" else "string"
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col(v, v_lbl, v_typ)
-  }
-  cols[[length(cols) + 1L]] <- jaspNg::jasp_col("slope", sprintf("%s (slope)", tr_lbl), "number")
-  if (is_freq) {
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("se", "SE", "number")
-    if (!is_glm && !identical(opts$trends_df, "asymptotic")) {
-      cols[[length(cols) + 1L]] <- jaspNg::jasp_col("df", "df", "number")
-    }
-  }
-  cols[[length(cols) + 1L]] <- jaspNg::jasp_col("lowerCI", "Lower", "number", overtitle = ci_ot)
-  cols[[length(cols) + 1L]] <- jaspNg::jasp_col("upperCI", "Upper", "number", overtitle = ci_ot)
-
-  if (is_freq && isTRUE(opts$trends_comparison) && !is.null(tdf)) {
-    stat_title <- if (tr_res$stat_is_t) "t" else "z"
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("stat", stat_title, "number")
-    cols[[length(cols) + 1L]] <- jaspNg::jasp_col("pval", "p", "pvalue")
-    if (isTRUE(opts$vovk_sellke)) {
-      cols[[length(cols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
-    }
-  }
-
-  rows <- lapply(seq_len(nrow(edf)), function(i) {
-    r <- list()
-    if (isTRUE(opts$trends_contrast)) r$number <- as.integer(i)
-    for (v in vars) {
-      r[[v]] <- if (isTRUE(prep$is_num_safe[[v]])) as.numeric(edf[[v]][i]) else as.character(edf[[v]][i])
-    }
-    r$slope <- as.numeric(edf$slope[i])
-    if (is_freq) {
-      r$se <- as.numeric(edf$SE[i])
-      if (!is_glm && !identical(opts$trends_df, "asymptotic")) r$df <- as.numeric(edf$df[i])
-    }
-    r$lowerCI <- as.numeric(edf$lower[i])
-    r$upperCI <- as.numeric(edf$upper[i])
-    if (is_freq && isTRUE(opts$trends_comparison) && !is.null(tdf)) {
-      r$stat <- as.numeric(tdf$stat[i])
-      r$pval <- as.numeric(tdf$pval[i])
-      if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
-    }
-    r
-  })
-
-  fns <- character(0)
-  if (length(tr_res$avgd_over) > 0L) {
-    ao_disp <- vapply(tr_res$avgd_over, function(a) prep$safe_to_display[[a]] %||% a, character(1L))
-    fns <- c(fns, sprintf("Results are averaged over the levels of: %s.", paste(ao_disp, collapse = ", ")))
-  }
-  if (isTRUE(tr_res$df_disabled)) {
-    fns <- c(fns, "Estimation of degrees of freedom disabled (i.e., asymptotic results shown), because the number of observations is large. To force estimation, check corresponding option.")
-  }
-  if (is_glm) {
-    fns <- c(fns, "Results are not on the response scale and might be misleading.")
-  }
-  if (is_freq && isTRUE(opts$trends_comparison)) {
-    fns <- c(fns, sprintf("P-values correspond to test of null hypothesis against %s.", opts$trends_comparison_with))
-    if (isTRUE(opts$vovk_sellke)) fns <- c(fns, .mm_msg_vovk_sellke())
-  }
-
-  report$table(
-    id        = "trends",
-    title     = "Estimated Trends",
-    columns   = cols,
-    rows      = rows,
-    footnotes = fns
-  )
-
-  if (isTRUE(opts$trends_contrast) && !is.null(tr_res$contrast_df) && nrow(tr_res$contrast_df) > 0L) {
-    cdf <- tr_res$contrast_df
-    ccols <- list(
-      jaspNg::jasp_col("contrast", "", "string"),
-      jaspNg::jasp_col("estimate", "Estimate", "number")
-    )
-    if (is_freq) {
-      ccols <- c(ccols, list(
-        jaspNg::jasp_col("se", "SE", "number"),
-        jaspNg::jasp_col("df", "df", "number")
-      ))
-    }
-    ccols <- c(ccols, list(
-      jaspNg::jasp_col("lowerCI", "Lower", "number", overtitle = ci_ot),
-      jaspNg::jasp_col("upperCI", "Upper", "number", overtitle = ci_ot)
-    ))
-    if (is_freq) {
-      ccols <- c(ccols, list(
-        jaspNg::jasp_col("stat", if (isTRUE(tr_res$contrast_stat_is_t)) "t" else "z", "number"),
-        jaspNg::jasp_col("pval", "p", "pvalue")
-      ))
-      if (isTRUE(opts$vovk_sellke)) {
-        ccols[[length(ccols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
-      }
-    }
-    crows <- lapply(seq_len(nrow(cdf)), function(i) {
-      r <- list(
-        contrast = as.character(cdf$contrast[i]),
-        estimate = as.numeric(cdf$estimate[i])
-      )
-      if (is_freq) {
-        r$se <- as.numeric(cdf$SE[i])
-        r$df <- as.numeric(cdf$df[i])
-      }
-      r$lowerCI <- as.numeric(cdf$lower[i])
-      r$upperCI <- as.numeric(cdf$upper[i])
-      if (is_freq) {
-        r$stat <- as.numeric(cdf$stat[i])
-        r$pval <- as.numeric(cdf$pval[i])
-        if (isTRUE(opts$vovk_sellke)) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
-      }
-      r
-    })
-    cfns <- character(0)
-    if (is_freq) {
-      cfns <- c(cfns, .mm_msg_p_adj(opts$trends_p_adjustment))
-      if (isTRUE(opts$vovk_sellke)) cfns <- c(cfns, .mm_msg_vovk_sellke())
-    }
-    report$table(
-      id        = "contrasts_trends",
-      title     = "Contrasts (Trends)",
-      columns   = ccols,
-      rows      = crows,
-      footnotes = cfns
-    )
-  }
+  .mm_emit_grid_and_contrast_tables(report, tr_res, tr_res$tr_df, prep, opts,
+                                    is_freq = is_freq, is_glm = is_glm, is_trends = TRUE)
 }
 
 # ---- Shared CAS Box & Formula-Env Hygiene for merMod / emmGrid ----
@@ -1322,44 +1256,46 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
   at_list <- list()
   for (v in vars_safe) {
     if (isTRUE(is_num_safe[[v]])) {
-      xv <- df_safe[[v]]
-      at_list[[v]] <- mean(xv, na.rm = TRUE) + c(-1, 0, 1) * sd_mult * stats::sd(xv, na.rm = TRUE)
+      ms <- jaspStatsNg::js_safe_mean_and_std(df_safe[[v]])
+      at_list[[v]] <- ms$mean + c(-1, 0, 1) * sd_mult * ms$sd
     }
   }
   at_list
 }
 
+.mm_with_emm_df_limits <- function(is_freq, is_glm, force_df, expr) {
+  if (!is_glm && is_freq) {
+    lim <- if (isTRUE(force_df)) Inf else 3000
+    old_emm <- emmeans::emm_options(pbkrtest.limit = lim, lmerTest.limit = lim)
+    on.exit(do.call(emmeans::emm_options, old_emm), add = TRUE)
+  }
+  force(expr)
+}
+
+.mm_check_df_disabled <- function(grid_obj, is_freq, is_glm, df_method) {
+  if (is_glm || !is_freq) return(FALSE)
+  actual_df_mesg <- tryCatch(tolower(as.character(attr(grid_obj@dffun, "mesg") %||% "")), error = function(e) "")
+  req_df <- tolower(if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method)
+  nzchar(actual_df_mesg) && !identical(req_df, actual_df_mesg) && !identical(req_df, "asymptotic")
+}
+
 .mm_build_emm_grid <- function(model_obj, vars_safe, at_list, is_freq, is_glm,
                                df_method = "asymptotic", force_df = FALSE,
                                use_response = TRUE) {
-  if (!is_glm && is_freq) {
-    old_emm <- emmeans::emm_options(
-      pbkrtest.limit = if (isTRUE(force_df)) Inf else 3000,
-      lmerTest.limit = if (isTRUE(force_df)) Inf else 3000
-    )
-    on.exit(do.call(emmeans::emm_options, old_emm), add = TRUE)
-  }
-
-  emm_args <- list(
-    object = model_obj,
-    specs  = vars_safe
-  )
-  if (length(at_list) > 0L) emm_args$at <- at_list
-  if (!is_glm && is_freq) {
-    emm_args$lmer.df <- if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method
-  }
-  if (is_glm && isTRUE(use_response)) {
-    emm_args$type <- "response"
-  }
-
-  .mm_suppress_known_noise(do.call(emmeans::emmeans, emm_args))
+  .mm_with_emm_df_limits(is_freq, is_glm, force_df, {
+    emm_args <- list(object = model_obj, specs = vars_safe)
+    if (length(at_list) > 0L) emm_args$at <- at_list
+    if (!is_glm && is_freq) {
+      emm_args$lmer.df <- if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method
+    }
+    if (is_glm && isTRUE(use_response)) emm_args$type <- "response"
+    .mm_suppress_known_noise(do.call(emmeans::emmeans, emm_args))
+  })
 }
 
 .mm_summarize_emm_grid <- function(emm, vars_safe, is_num_safe, ci_level,
                                    is_freq, is_glm, df_method = "asymptotic") {
-  ci_lvl <- as.numeric(ci_level)[1L]
-  tab <- as.data.frame(summary(emm, level = ci_lvl))
-
+  tab <- as.data.frame(summary(emm, level = as.numeric(ci_level)[1L]))
   if (is_freq) {
     se_idx  <- grep("^SE$", colnames(tab))[1L]
     est_col <- tab[, se_idx - 1L]
@@ -1370,8 +1306,6 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
     se_col  <- rep(NA_real_, nrow(tab))
     df_col  <- rep(NA_real_, nrow(tab))
   }
-  lo_col <- tab[, ncol(tab) - 1L]
-  hi_col <- tab[, ncol(tab)]
 
   emm_df <- tab[, vars_safe, drop = FALSE]
   for (v in vars_safe) {
@@ -1380,54 +1314,32 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
   emm_df$estimate <- as.numeric(est_col)
   emm_df$SE       <- as.numeric(se_col)
   emm_df$df       <- as.numeric(df_col)
-  emm_df$lower    <- as.numeric(lo_col)
-  emm_df$upper    <- as.numeric(hi_col)
-
-  df_disabled <- FALSE
-  if (!is_glm && is_freq) {
-    actual_df_mesg <- tryCatch(tolower(as.character(attr(emm@dffun, "mesg") %||% "")), error = function(e) "")
-    req_df <- tolower(if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method)
-    if (nzchar(actual_df_mesg) && !identical(req_df, actual_df_mesg) && !identical(req_df, "asymptotic")) {
-      df_disabled <- TRUE
-    }
-  }
+  emm_df$lower    <- as.numeric(tab[, ncol(tab) - 1L])
+  emm_df$upper    <- as.numeric(tab[, ncol(tab)])
 
   list(
     vars_safe   = vars_safe,
     emm_df      = emm_df,
     avgd_over   = as.character(emm@misc$avgd.over %||% character(0)),
-    df_disabled = df_disabled
+    df_disabled = .mm_check_df_disabled(emm, is_freq, is_glm, df_method)
   )
 }
 
 .mm_build_trends_grid <- function(model_obj, df_safe, trend_var_safe, vars_safe, at_list,
                                   is_freq, is_glm, df_method = "asymptotic", force_df = FALSE) {
-  if (!is_glm && is_freq) {
-    old_emm <- emmeans::emm_options(
-      pbkrtest.limit = if (isTRUE(force_df)) Inf else 3000,
-      lmerTest.limit = if (isTRUE(force_df)) Inf else 3000
-    )
-    on.exit(do.call(emmeans::emm_options, old_emm), add = TRUE)
-  }
-
-  tr_args <- list(
-    object = model_obj,
-    data   = df_safe,
-    specs  = vars_safe,
-    var    = trend_var_safe
-  )
-  if (length(at_list) > 0L) tr_args$at <- at_list
-  if (!is_glm && is_freq) {
-    tr_args$lmer.df <- if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method
-  }
-
-  .mm_suppress_known_noise(do.call(emmeans::emtrends, tr_args))
+  .mm_with_emm_df_limits(is_freq, is_glm, force_df, {
+    tr_args <- list(object = model_obj, data = df_safe, specs = vars_safe, var = trend_var_safe)
+    if (length(at_list) > 0L) tr_args$at <- at_list
+    if (!is_glm && is_freq) {
+      tr_args$lmer.df <- if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method
+    }
+    .mm_suppress_known_noise(do.call(emmeans::emtrends, tr_args))
+  })
 }
 
 .mm_summarize_trends_grid <- function(emt, trend_var_safe, is_num_safe, ci_level,
                                       is_freq, is_glm, df_method = "asymptotic") {
-  ci_lvl <- as.numeric(ci_level)[1L]
-  tab <- as.data.frame(summary(emt, level = ci_lvl))
+  tab <- as.data.frame(summary(emt, level = as.numeric(ci_level)[1L]))
   tr_idx <- grep("\\.trend$", colnames(tab))[1L]
   mod_cols <- colnames(tab)[seq_len(tr_idx - 1L)]
 
@@ -1436,31 +1348,17 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
     if (!isTRUE(is_num_safe[[v]])) tr_df[[v]] <- as.character(tr_df[[v]])
   }
   tr_df$slope <- as.numeric(tab[, tr_idx])
-  if (is_freq) {
-    tr_df$SE <- as.numeric(tab[, "SE"])
-    tr_df$df <- if ("df" %in% colnames(tab)) as.numeric(tab[, "df"]) else rep(NA_real_, nrow(tab))
-  } else {
-    tr_df$SE <- rep(NA_real_, nrow(tab))
-    tr_df$df <- rep(NA_real_, nrow(tab))
-  }
+  tr_df$SE    <- if (is_freq) as.numeric(tab[, "SE"]) else rep(NA_real_, nrow(tab))
+  tr_df$df    <- if (is_freq && "df" %in% colnames(tab)) as.numeric(tab[, "df"]) else rep(NA_real_, nrow(tab))
   tr_df$lower <- as.numeric(tab[, ncol(tab) - 1L])
   tr_df$upper <- as.numeric(tab[, ncol(tab)])
-
-  df_disabled <- FALSE
-  if (!is_glm && is_freq) {
-    actual_df_mesg <- tryCatch(tolower(as.character(attr(emt@dffun, "mesg") %||% "")), error = function(e) "")
-    req_df <- tolower(if (identical(df_method, "kenwardRoger")) "kenward-roger" else df_method)
-    if (nzchar(actual_df_mesg) && !identical(req_df, actual_df_mesg) && !identical(req_df, "asymptotic")) {
-      df_disabled <- TRUE
-    }
-  }
 
   list(
     trend_var_safe = trend_var_safe,
     vars_safe      = mod_cols,
     tr_df          = tr_df,
     avgd_over      = as.character(emt@misc$avgd.over %||% character(0)),
-    df_disabled    = df_disabled
+    df_disabled    = .mm_check_df_disabled(emt, is_freq, is_glm, df_method)
   )
 }
 
@@ -1531,8 +1429,7 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
 
 .mm_summarize_contrast_bayes_obj <- function(ct_obj, cname, ci_level, is_trends = FALSE) {
   if (is.null(ct_obj)) return(NULL)
-  ci_lvl <- as.numeric(ci_level)[1L]
-  cdf_raw <- as.data.frame(summary(ct_obj, level = ci_lvl))
+  cdf_raw <- as.data.frame(summary(ct_obj, level = as.numeric(ci_level)[1L]))
   list(
     est_name = if (is_trends) "estimate" else colnames(cdf_raw)[ncol(cdf_raw) - 2L],
     row_df = data.frame(
@@ -1543,118 +1440,4 @@ jasp_cas_encode.jasp_mm_mer_box <- function(x) {
       stringsAsFactors = FALSE
     )
   )
-}
-
-.mm_compute_emm_from_model <- function(model_obj, df_safe, is_num_safe, vars_safe,
-                                       sd_mult, ci_level, is_freq, is_glm,
-                                       df_method = "asymptotic", force_df = FALSE,
-                                       use_response = TRUE, do_comp = FALSE, comp_null = 0,
-                                       contrasts_list = list(), p_adj = "holm") {
-  at_list <- .mm_compute_at_list(df_safe, is_num_safe, vars_safe, sd_mult)
-  emm <- .mm_build_emm_grid(
-    model_obj    = model_obj,
-    vars_safe    = vars_safe,
-    at_list      = at_list,
-    is_freq      = is_freq,
-    is_glm       = is_glm,
-    df_method    = df_method,
-    force_df     = force_df,
-    use_response = use_response
-  )
-  out <- .mm_summarize_emm_grid(emm, vars_safe, is_num_safe, ci_level, is_freq, is_glm, df_method = df_method)
-  test_df <- NULL
-  stat_is_t <- FALSE
-  if (is_freq && isTRUE(do_comp)) {
-    tres <- .mm_test_emm_grid(emm, comp_null)
-    test_df <- tres$test_df
-    stat_is_t <- tres$stat_is_t
-  }
-
-  contrast_df <- NULL
-  contrast_est_name <- "estimate"
-  contrast_stat_is_t <- FALSE
-  if (length(contrasts_list) > 0L) {
-    valid_contrs <- Filter(function(w) length(w) == nrow(out$emm_df), contrasts_list)
-    if (length(valid_contrs) > 0L) {
-      if (is_freq) {
-        cres <- .mm_contrast_raw_freq(emm, valid_contrs, is_glm, use_response, p_adj = p_adj, is_trends = FALSE)
-        if (!is.null(cres)) {
-          contrast_est_name <- cres$est_name
-          contrast_stat_is_t <- cres$stat_is_t
-          contrast_df <- .mm_finalize_contrast_freq_df(cres$raw_df, ci_level = ci_level)
-        }
-      } else {
-        ct_obj <- .mm_contrast_raw_bayes(emm, valid_contrs, is_glm, use_response, is_trends = FALSE)
-        if (!is.null(ct_obj)) {
-          bsum <- .mm_summarize_contrast_bayes_obj(ct_obj, names(valid_contrs), ci_level = ci_level, is_trends = FALSE)
-          contrast_est_name <- bsum$est_name
-          contrast_df <- bsum$row_df
-        }
-      }
-    }
-  }
-
-  c(out, list(
-    test_df            = test_df,
-    stat_is_t          = stat_is_t,
-    contrast_df        = contrast_df,
-    contrast_est_name  = contrast_est_name,
-    contrast_stat_is_t = contrast_stat_is_t
-  ))
-}
-
-.mm_compute_trends_from_model <- function(model_obj, df_safe, is_num_safe,
-                                          trend_var_safe, vars_safe,
-                                          sd_mult, ci_level, is_freq, is_glm,
-                                          df_method = "asymptotic", force_df = FALSE,
-                                          do_comp = FALSE, comp_null = 0,
-                                          contrasts_list = list(), p_adj = "holm") {
-  at_list <- .mm_compute_at_list(df_safe, is_num_safe, vars_safe, sd_mult)
-  emt <- .mm_build_trends_grid(
-    model_obj      = model_obj,
-    df_safe        = df_safe,
-    trend_var_safe = trend_var_safe,
-    vars_safe      = vars_safe,
-    at_list        = at_list,
-    is_freq        = is_freq,
-    is_glm         = is_glm,
-    df_method      = df_method,
-    force_df       = force_df
-  )
-  out <- .mm_summarize_trends_grid(emt, trend_var_safe, is_num_safe, ci_level, is_freq, is_glm, df_method = df_method)
-  test_df <- NULL
-  stat_is_t <- FALSE
-  if (is_freq && isTRUE(do_comp)) {
-    tres <- .mm_test_emm_grid(emt, comp_null)
-    test_df <- tres$test_df
-    stat_is_t <- tres$stat_is_t
-  }
-
-  contrast_df <- NULL
-  contrast_stat_is_t <- FALSE
-  if (length(contrasts_list) > 0L) {
-    valid_contrs <- Filter(function(w) length(w) == nrow(out$tr_df), contrasts_list)
-    if (length(valid_contrs) > 0L) {
-      if (is_freq) {
-        cres <- .mm_contrast_raw_freq(emt, valid_contrs, is_glm, use_response = FALSE, p_adj = p_adj, is_trends = TRUE)
-        if (!is.null(cres)) {
-          contrast_stat_is_t <- cres$stat_is_t
-          contrast_df <- .mm_finalize_contrast_freq_df(cres$raw_df, ci_level = ci_level)
-        }
-      } else {
-        ct_obj <- .mm_contrast_raw_bayes(emt, valid_contrs, is_glm, use_response = FALSE, is_trends = TRUE)
-        if (!is.null(ct_obj)) {
-          bsum <- .mm_summarize_contrast_bayes_obj(ct_obj, names(valid_contrs), ci_level = ci_level, is_trends = TRUE)
-          contrast_df <- bsum$row_df
-        }
-      }
-    }
-  }
-
-  c(out, list(
-    test_df            = test_df,
-    stat_is_t          = stat_is_t,
-    contrast_df        = contrast_df,
-    contrast_stat_is_t = contrast_stat_is_t
-  ))
 }

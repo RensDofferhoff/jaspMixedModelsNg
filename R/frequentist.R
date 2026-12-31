@@ -13,6 +13,18 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   df_safe
 }
 
+.mm_validate_freq_method <- function(kind, family, test_method, is_intercept_ml) {
+  if (identical(kind, "GLMM") && identical(test_method, "parametricBootstrap") && !identical(family, "gaussian")) {
+    jaspNg::jasp_validation_error(sprintf(
+      "Parametric bootstrap is not supported for %s family. Please use a different test method (e.g., likelihood ratio test).",
+      family
+    ))
+  }
+  if (identical(kind, "GLMM") && identical(family, "binomial") && isTRUE(is_intercept_ml)) {
+    jaspNg::jasp_validation_error("Mixed-effects models with a fixed intercept only are not supported for aggregated binomial family.")
+  }
+}
+
 .mm_fit_full_mer <- function(df_safe, formula_str, kind, reml, family = NULL, link = NULL) {
   form <- stats::as.formula(formula_str, env = new.env(parent = baseenv()))
   has_uncorr <- grepl("||", formula_str, fixed = TRUE)
@@ -68,32 +80,14 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   # numerical Hessians never overflow df to Inf or underflow df/p to NA; normal-scale untouched.
   is_gauss_id <- identical(kind, "LMM") ||
     (identical(kind, "GLMM") && identical(family, "gaussian") && identical(link, "identity"))
-  y_scale <- 1.0
-  if (is_gauss_id) {
-    dep_col <- trimws(strsplit(formula_str, "~", fixed = TRUE)[[1L]][1L])
-    if (dep_col %in% names(df_c) && is.numeric(df_c[[dep_col]])) {
-      y_raw <- as.numeric(df_c[[dep_col]])
-      y_spread <- max(abs(y_raw - mean(y_raw)))
-      if (is.finite(y_spread) && y_spread > 0 && (y_spread < 1e-3 || y_spread > 1e3)) {
-        y_scale <- y_spread
-        df_c[[dep_col]] <- y_raw / y_scale
-        mer_box <- NULL
-      }
-    }
-  }
+  sc <- .mm_compute_y_scale(df_c, formula_str, is_gauss_id)
+  df_c <- sc$df
+  y_scale <- sc$y_scale
+  if (y_scale != 1.0) mer_box <- NULL
 
   is_intercept_ml <- !isTRUE(has_fixed_terms) &&
     (test_method %in% c("likelihoodRatioTest", "parametricBootstrap"))
-
-  if (identical(kind, "GLMM") && identical(test_method, "parametricBootstrap") && !identical(family, "gaussian")) {
-    jaspNg::jasp_validation_error(sprintf(
-      "Parametric bootstrap is not supported for %s family. Please use a different test method (e.g., likelihood ratio test).",
-      family
-    ))
-  }
-  if (identical(kind, "GLMM") && identical(family, "binomial") && is_intercept_ml) {
-    jaspNg::jasp_validation_error("Mixed-effects models with a fixed intercept only are not supported for aggregated binomial family.")
-  }
+  .mm_validate_freq_method(kind, family, test_method, is_intercept_ml)
 
   old_afex <- afex::afex_options(
     type            = 3,
@@ -224,53 +218,28 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   fe_mat <- summary(full_model)$coefficients
   fe_num <- unname(as.matrix(fe_mat))
   if (y_scale != 1.0) {
-    cn_fe <- colnames(fe_mat)
-    scale_cols <- which(cn_fe %in% c("Estimate", "Std. Error"))
+    scale_cols <- which(colnames(fe_mat) %in% c("Estimate", "Std. Error"))
     if (length(scale_cols) > 0L) fe_num[, scale_cols] <- fe_num[, scale_cols] * y_scale
   }
-  fe_coef <- list(
-    rownames = rownames(fe_mat),
-    colnames = colnames(fe_mat),
-    mat      = fe_num
+  fe_coef <- list(rownames = rownames(fe_mat), colnames = colnames(fe_mat), mat = fe_num)
+
+  # Variance/Correlation components & Random effects estimates
+  re_info <- .mm_extract_vc_ranef(
+    vc_raw        = lme4::VarCorr(full_model),
+    re_raw        = lme4::ranef(full_model),
+    res_sigma_raw = tryCatch(as.numeric(stats::sigma(full_model)), error = function(e) NA_real_),
+    y_scale       = y_scale
   )
-
-  # Variance/Correlation components
-  vc_raw <- lme4::VarCorr(full_model)
-  var_corr <- lapply(seq_along(vc_raw), function(gi) {
-    tv <- vc_raw[[gi]]
-    list(
-      group  = names(vc_raw)[gi],
-      stddev = attr(tv, "stddev") * y_scale,
-      corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
-    )
-  })
-  res_sigma <- tryCatch(as.numeric(stats::sigma(full_model)) * y_scale, error = function(e) NA_real_)
-
-  # Random effects estimates
-  re_raw <- lme4::ranef(full_model)
-  ranef_list <- lapply(seq_along(re_raw), function(gi) {
-    rdf <- as.data.frame(re_raw[[gi]])
-    if (y_scale != 1.0) {
-      for (ci in seq_along(rdf)) {
-        if (is.numeric(rdf[[ci]])) rdf[[ci]] <- rdf[[ci]] * y_scale
-      }
-    }
-    list(group = names(re_raw)[gi], df = rdf)
-  })
-
-  # Convergence / singularity diagnostics
-  is_sing <- lme4::isSingular(full_model)
-  conv_msgs <- full_model@optinfo$conv$lme4$messages
 
   list(
     anova_rows    = anova_rows,
     fit_stats     = fit_stats,
     fe_coef       = fe_coef,
-    var_corr      = var_corr,
-    res_sigma     = res_sigma,
-    ranef_list    = ranef_list,
-    is_singular   = is_sing,
-    conv_messages = conv_msgs
+    var_corr      = re_info$var_corr,
+    res_sigma     = re_info$res_sigma,
+    ranef_list    = re_info$ranef_list,
+    is_singular   = lme4::isSingular(full_model),
+    conv_messages = full_model@optinfo$conv$lme4$messages
   )
 }
 
@@ -279,21 +248,11 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
            factor_contrast, type, test_method, intercept_test, bootstrap_samples,
            family = NULL, link = NULL, mer_box = NULL) {
     .mm_fit_freq_impl(
-      df_safe           = df_safe,
-      formula_str       = formula_str,
-      kind              = kind,
-      fixed_vars_safe   = fixed_vars_safe,
-      has_fixed_terms   = has_fixed_terms,
-      factor_contrast   = factor_contrast,
-      type              = type,
-      test_method       = test_method,
-      intercept_test    = intercept_test,
-      bootstrap_samples = bootstrap_samples,
-      family            = family,
-      link              = link,
-      set_seed          = FALSE,
-      seed              = NULL,
-      mer_box           = mer_box
+      df_safe = df_safe, formula_str = formula_str, kind = kind,
+      fixed_vars_safe = fixed_vars_safe, has_fixed_terms = has_fixed_terms,
+      factor_contrast = factor_contrast, type = type, test_method = test_method,
+      intercept_test = intercept_test, bootstrap_samples = bootstrap_samples,
+      family = family, link = link, set_seed = FALSE, seed = NULL, mer_box = mer_box
     )
   }
 
@@ -302,38 +261,22 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
            factor_contrast, type, test_method, intercept_test, bootstrap_samples,
            family = NULL, link = NULL, seed = 1L, mer_box = NULL) {
     .mm_fit_freq_impl(
-      df_safe           = df_safe,
-      formula_str       = formula_str,
-      kind              = kind,
-      fixed_vars_safe   = fixed_vars_safe,
-      has_fixed_terms   = has_fixed_terms,
-      factor_contrast   = factor_contrast,
-      type              = type,
-      test_method       = test_method,
-      intercept_test    = intercept_test,
-      bootstrap_samples = bootstrap_samples,
-      family            = family,
-      link              = link,
-      set_seed          = TRUE,
-      seed              = seed,
-      mer_box           = mer_box
+      df_safe = df_safe, formula_str = formula_str, kind = kind,
+      fixed_vars_safe = fixed_vars_safe, has_fixed_terms = has_fixed_terms,
+      factor_contrast = factor_contrast, type = type, test_method = test_method,
+      intercept_test = intercept_test, bootstrap_samples = bootstrap_samples,
+      family = family, link = link, set_seed = TRUE, seed = seed, mer_box = mer_box
     )
   }
 
 .mm_emm_freq_grid_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(mer_box, vars_safe, at_list, is_glm, df_method, force_df, use_response) {
     jaspNg::jasp_check_cancelled()
-    emm <- .mm_build_emm_grid(
-      model_obj    = mer_box$obj,
-      vars_safe    = vars_safe,
-      at_list      = at_list,
-      is_freq      = TRUE,
-      is_glm       = is_glm,
-      df_method    = df_method,
-      force_df     = force_df,
-      use_response = use_response
-    )
-    .mm_wrap_cas_box(emm)
+    .mm_wrap_cas_box(.mm_build_emm_grid(
+      model_obj = mer_box$obj, vars_safe = vars_safe, at_list = at_list,
+      is_freq = TRUE, is_glm = is_glm, df_method = df_method,
+      force_df = force_df, use_response = use_response
+    ))
   }
 
 .mm_trends_freq_grid_step <- jaspNg::jasp_step(cache = "auto") %jasp%
@@ -341,18 +284,11 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
            trend_var_safe, vars_safe, at_list, is_glm, df_method, force_df) {
     jaspNg::jasp_check_cancelled()
     df_c <- .mm_apply_contrasts_df(df_safe, fixed_vars_safe, factor_contrast)
-    emt <- .mm_build_trends_grid(
-      model_obj      = mer_box$obj,
-      df_safe        = df_c,
-      trend_var_safe = trend_var_safe,
-      vars_safe      = vars_safe,
-      at_list        = at_list,
-      is_freq        = TRUE,
-      is_glm         = is_glm,
-      df_method      = df_method,
-      force_df       = force_df
-    )
-    .mm_wrap_cas_box(emt)
+    .mm_wrap_cas_box(.mm_build_trends_grid(
+      model_obj = mer_box$obj, df_safe = df_c, trend_var_safe = trend_var_safe,
+      vars_safe = vars_safe, at_list = at_list, is_freq = TRUE,
+      is_glm = is_glm, df_method = df_method, force_df = force_df
+    ))
   }
 
 .mm_grid_test_step <- jaspNg::jasp_step(cache = "auto") %jasp%
@@ -364,10 +300,9 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
 .mm_single_contrast_freq_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(grid_box, cname, cweights, is_glm, use_response, is_trends) {
     jaspNg::jasp_check_cancelled()
-    cn <- stats::setNames(list(as.numeric(cweights)), cname)
     .mm_contrast_raw_freq(
       grid         = grid_box$obj,
-      contrs_named = cn,
+      contrs_named = stats::setNames(list(as.numeric(cweights)), cname),
       is_glm       = is_glm,
       use_response = use_response,
       p_adj        = "none",
@@ -399,12 +334,8 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     raw_rows <- list()
     for (nm in names(valid_contrs)) {
       cres <- .mm_single_contrast_freq_step(
-        grid_box     = grid_box,
-        cname        = nm,
-        cweights     = as.numeric(valid_contrs[[nm]]),
-        is_glm       = is_glm,
-        use_response = use_response,
-        is_trends    = is_trends
+        grid_box = grid_box, cname = nm, cweights = as.numeric(valid_contrs[[nm]]),
+        is_glm = is_glm, use_response = use_response, is_trends = is_trends
       )
       if (!is.null(cres)) {
         est_name <- cres$est_name
@@ -415,19 +346,14 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     if (length(raw_rows) == 0L) {
       return(list(contrast_df = NULL, contrast_est_name = est_name, contrast_stat_is_t = stat_is_t))
     }
-    raw_df <- do.call(rbind, raw_rows)
-    cdf <- .mm_finalize_contrast_freq_df(raw_df, ci_level = ci_level, p_adj = p_adj)
+    cdf <- .mm_finalize_contrast_freq_df(do.call(rbind, raw_rows), ci_level = ci_level, p_adj = p_adj)
     return(list(contrast_df = cdf, contrast_est_name = est_name, contrast_stat_is_t = stat_is_t))
   }
 
   # Covariance-dependent multiplicity adjustments (mvt, scheffe, tukey)
   cres <- .mm_multi_contrast_freq_step(
-    grid_box     = grid_box,
-    valid_contrs = valid_contrs,
-    is_glm       = is_glm,
-    use_response = use_response,
-    p_adj        = p_adj,
-    is_trends    = is_trends
+    grid_box = grid_box, valid_contrs = valid_contrs,
+    is_glm = is_glm, use_response = use_response, p_adj = p_adj, is_trends = is_trends
   )
   if (is.null(cres)) {
     return(list(contrast_df = NULL, contrast_est_name = "estimate", contrast_stat_is_t = FALSE))
@@ -453,58 +379,32 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   has_fixed_terms <- length(prep$fixed_terms_safe) > 0L
-  is_pb <- identical(opts$test_method, "parametricBootstrap")
-  is_lrt_or_pb <- opts$test_method %in% c("likelihoodRatioTest", "parametricBootstrap")
+  is_pb           <- identical(opts$test_method, "parametricBootstrap")
+  is_lrt_or_pb    <- opts$test_method %in% c("likelihoodRatioTest", "parametricBootstrap")
   is_intercept_ml <- !has_fixed_terms && is_lrt_or_pb
-
-  if (is_glm && is_pb && !identical(opts$family, "gaussian")) {
-    jaspNg::jasp_validation_error(sprintf(
-      "Parametric bootstrap is not supported for %s family. Please use a different test method (e.g., likelihood ratio test).",
-      opts$family
-    ))
-  }
-  if (is_glm && identical(opts$family, "binomial") && is_intercept_ml) {
-    jaspNg::jasp_validation_error("Mixed-effects models with a fixed intercept only are not supported for aggregated binomial family.")
-  }
+  .mm_validate_freq_method(kind, if (is_glm) opts$family else NULL, opts$test_method, is_intercept_ml)
 
   # Pre-determine whether any consumer needs the shared full merMod fit step
-  x_orig <- .mm_parse_var_list(opts$plot_horizontal_axis)
-  plot_vars_safe <- character(0)
-  need_plot_emm <- FALSE
-  if (length(x_orig) > 0L) {
-    t_orig <- .mm_parse_var_list(opts$plot_separate_lines)
-    p_orig <- .mm_parse_var_list(opts$plot_separate_plots)
-    plot_vars_safe <- unique(unname(prep$orig_to_safe[c(x_orig, t_orig, p_orig)]))
-    plot_vars_safe <- plot_vars_safe[!is.na(plot_vars_safe)]
-    has_cont_plot <- any(vapply(plot_vars_safe, function(v) isTRUE(prep$is_num_safe[[v]]), logical(1L)))
-    need_plot_emm <- (opts$plot_ci_type %in% c("model", "none")) && length(plot_vars_safe) > 0L && !has_cont_plot
-  }
-  mm_orig <- .mm_parse_var_list(opts$marginal_means_terms)
-  mm_safe <- unname(prep$orig_to_safe[mm_orig[mm_orig %in% names(prep$orig_to_safe)]])
+  pvars     <- .mm_compute_plot_vars(opts, prep)
+  mm_orig   <- .mm_parse_var_list(opts$marginal_means_terms)
+  mm_safe   <- unname(prep$orig_to_safe[mm_orig[mm_orig %in% names(prep$orig_to_safe)]])
   tr_v_orig <- .mm_parse_single_var(opts$trends_trend_variable)
   tr_m_orig <- .mm_parse_var_list(opts$trends_variables)
   tr_v_safe <- if (nzchar(tr_v_orig) && tr_v_orig %in% names(prep$orig_to_safe)) prep$orig_to_safe[[tr_v_orig]] else ""
   tr_m_safe <- unname(prep$orig_to_safe[tr_m_orig[tr_m_orig %in% names(prep$orig_to_safe)]])
-  need_emm <- length(mm_safe) > 0L
-  need_trends <- nzchar(tr_v_safe) && length(tr_m_safe) > 0L
 
   reml_full <- identical(kind, "LMM") && (opts$test_method %in% c("satterthwaite", "kenwardRoger"))
-  fam_arg <- if (is_glm) opts$family else NULL
-  lnk_arg <- if (is_glm) opts$link else NULL
+  fam_arg   <- if (is_glm) opts$family else NULL
+  lnk_arg   <- if (is_glm) opts$link else NULL
 
   mer_box <- NULL
   get_mer_box <- function() {
     if (is.null(mer_box)) {
       mer_box <<- tryCatch(
         .mm_full_mer_fit_step(
-          df_safe         = prep$df_safe,
-          formula_str     = prep$formula_str,
-          kind            = kind,
-          fixed_vars_safe = prep$fixed_vars_safe,
-          factor_contrast = opts$factor_contrast,
-          reml            = reml_full,
-          family          = fam_arg,
-          link            = lnk_arg
+          df_safe = prep$df_safe, formula_str = prep$formula_str, kind = kind,
+          fixed_vars_safe = prep$fixed_vars_safe, factor_contrast = opts$factor_contrast,
+          reml = reml_full, family = fam_arg, link = lnk_arg
         ),
         jasp_validation_error = function(e) {
           jaspNg::jasp_validation_error(jaspNg::jasp_decode_aliases(conditionMessage(e), prep$safe_to_display))
@@ -514,62 +414,38 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     mer_box
   }
 
-  mer_box_for_fit <- if (is_intercept_ml) get_mer_box() else NULL
+  mer_box_for_fit    <- if (is_intercept_ml) get_mer_box() else NULL
   eff_intercept_test <- if (is_lrt_or_pb) opts$intercept_test else FALSE
-  eff_boot_samples <- if (is_pb) opts$bootstrap_samples else 0L
+  eff_boot_samples   <- if (is_pb) opts$bootstrap_samples else 0L
 
   fit <- tryCatch(
     {
       if (is_pb && isTRUE(opts$set_seed)) {
         .mm_fit_freq_pb_step(
-          df_safe           = prep$df_safe,
-          formula_str       = prep$formula_str,
-          kind              = kind,
-          fixed_vars_safe   = prep$fixed_vars_safe,
-          has_fixed_terms   = has_fixed_terms,
-          factor_contrast   = opts$factor_contrast,
-          type              = opts$type,
-          test_method       = opts$test_method,
-          intercept_test    = eff_intercept_test,
-          bootstrap_samples = eff_boot_samples,
-          family            = fam_arg,
-          link              = lnk_arg,
-          seed              = as.integer(opts$seed),
-          mer_box           = mer_box_for_fit
+          df_safe = prep$df_safe, formula_str = prep$formula_str, kind = kind,
+          fixed_vars_safe = prep$fixed_vars_safe, has_fixed_terms = has_fixed_terms,
+          factor_contrast = opts$factor_contrast, type = opts$type,
+          test_method = opts$test_method, intercept_test = eff_intercept_test,
+          bootstrap_samples = eff_boot_samples, family = fam_arg, link = lnk_arg,
+          seed = as.integer(opts$seed), mer_box = mer_box_for_fit
         )
       } else if (is_pb) {
         .mm_fit_freq_impl(
-          df_safe           = prep$df_safe,
-          formula_str       = prep$formula_str,
-          kind              = kind,
-          fixed_vars_safe   = prep$fixed_vars_safe,
-          has_fixed_terms   = has_fixed_terms,
-          factor_contrast   = opts$factor_contrast,
-          type              = opts$type,
-          test_method       = opts$test_method,
-          intercept_test    = eff_intercept_test,
-          bootstrap_samples = eff_boot_samples,
-          family            = fam_arg,
-          link              = lnk_arg,
-          set_seed          = FALSE,
-          seed              = NULL,
-          mer_box           = mer_box_for_fit
+          df_safe = prep$df_safe, formula_str = prep$formula_str, kind = kind,
+          fixed_vars_safe = prep$fixed_vars_safe, has_fixed_terms = has_fixed_terms,
+          factor_contrast = opts$factor_contrast, type = opts$type,
+          test_method = opts$test_method, intercept_test = eff_intercept_test,
+          bootstrap_samples = eff_boot_samples, family = fam_arg, link = lnk_arg,
+          set_seed = FALSE, seed = NULL, mer_box = mer_box_for_fit
         )
       } else {
         .mm_fit_freq_step(
-          df_safe           = prep$df_safe,
-          formula_str       = prep$formula_str,
-          kind              = kind,
-          fixed_vars_safe   = prep$fixed_vars_safe,
-          has_fixed_terms   = has_fixed_terms,
-          factor_contrast   = opts$factor_contrast,
-          type              = opts$type,
-          test_method       = opts$test_method,
-          intercept_test    = eff_intercept_test,
-          bootstrap_samples = eff_boot_samples,
-          family            = fam_arg,
-          link              = lnk_arg,
-          mer_box           = mer_box_for_fit
+          df_safe = prep$df_safe, formula_str = prep$formula_str, kind = kind,
+          fixed_vars_safe = prep$fixed_vars_safe, has_fixed_terms = has_fixed_terms,
+          factor_contrast = opts$factor_contrast, type = opts$type,
+          test_method = opts$test_method, intercept_test = eff_intercept_test,
+          bootstrap_samples = eff_boot_samples, family = fam_arg, link = lnk_arg,
+          mer_box = mer_box_for_fit
         )
       }
     },
@@ -580,16 +456,13 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
 
   # 1. ANOVA Summary table
   is_f_test <- opts$test_method %in% c("satterthwaite", "kenwardRoger")
-  is_pb     <- identical(opts$test_method, "parametricBootstrap")
   acols <- list(
     jaspNg::jasp_col("effect", "Effect", "string"),
     jaspNg::jasp_col("df", "df", if (is_f_test) "string" else "int"),
     jaspNg::jasp_col("stat", if (is_f_test) "F" else "ChiSq", "number"),
     jaspNg::jasp_col("pval", "p", "pvalue")
   )
-  if (is_pb) {
-    acols[[length(acols) + 1L]] <- jaspNg::jasp_col("pvalBoot", "p (bootstrap)", "pvalue")
-  }
+  if (is_pb) acols[[length(acols) + 1L]] <- jaspNg::jasp_col("pvalBoot", "p (bootstrap)", "pvalue")
   if (isTRUE(opts$vovk_sellke)) {
     acols[[length(acols) + 1L]] <- jaspNg::jasp_col("vovkSellke", "VS-MPR", "number")
     if (is_pb) acols[[length(acols) + 1L]] <- jaspNg::jasp_col("pvalBootVS", "VS-MPR (bootstrap)", "number")
@@ -597,15 +470,15 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
 
   arows <- lapply(fit$anova_rows, function(ar) {
     r <- list(
-      effect = .mm_format_effect_term(ar$effect_raw, prep$safe_to_display),
-      df     = ar$df_val,
-      stat   = ar$stat,
-      pval   = ar$pval
+      effect = jaspNg::jasp_cell_str(.mm_format_effect_term(ar$effect_raw, prep$safe_to_display), default = ""),
+      df     = if (is_f_test) jaspNg::jasp_cell_str(ar$df_val, default = "") else jaspNg::jasp_cell_int(ar$df_val),
+      stat   = jaspNg::jasp_cell_num(ar$stat),
+      pval   = jaspNg::jasp_cell_num(ar$pval)
     )
-    if (is_pb) r$pvalBoot <- ar$pval_boot
+    if (is_pb) r$pvalBoot <- jaspNg::jasp_cell_num(ar$pval_boot)
     if (isTRUE(opts$vovk_sellke)) {
-      r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(ar$pval)
-      if (is_pb) r$pvalBootVS <- jaspStatsNg::js_vovk_sellke_mpr(ar$pval_boot)
+      r$vovkSellke <- jaspNg::jasp_cell_num(jaspStatsNg::js_vovk_sellke_mpr(ar$pval))
+      if (is_pb) r$pvalBootVS <- jaspNg::jasp_cell_num(jaspStatsNg::js_vovk_sellke_mpr(ar$pval_boot))
     }
     r
   })
@@ -637,13 +510,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   afns <- c(afns, sprintf("Model terms tested with %s method.", method_lbl))
   if (isTRUE(opts$vovk_sellke)) afns <- c(afns, .mm_msg_vovk_sellke())
 
-  report$table(
-    id        = "anova_summary",
-    title     = "ANOVA Summary",
-    columns   = acols,
-    rows      = arows,
-    footnotes = afns
-  )
+  report$table(id = "anova_summary", title = "ANOVA Summary", columns = acols, rows = arows, footnotes = afns)
 
   # 2. Model Summary (Fit statistics + Sample sizes)
   if (isTRUE(opts$model_summary)) {
@@ -657,12 +524,13 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
       jaspNg::jasp_col("bic", "BIC", "number")
     )
     fs_row <- list(
-      loglik = fs$loglik,
-      df     = fs$df,
-      aic    = fs$aic,
-      bic    = fs$bic
+      loglik = jaspNg::jasp_cell_num(fs$loglik),
+      df     = jaspNg::jasp_cell_int(fs$df),
+      aic    = jaspNg::jasp_cell_num(fs$aic),
+      bic    = jaspNg::jasp_cell_num(fs$bic)
     )
-    if (isTRUE(fs$is_reml)) fs_row$devianceREML <- fs$deviance_reml else fs_row$deviance <- fs$deviance
+    if (isTRUE(fs$is_reml)) fs_row$devianceREML <- jaspNg::jasp_cell_num(fs$deviance_reml)
+    else fs_row$deviance <- jaspNg::jasp_cell_num(fs$deviance)
     fs_fn <- if (isTRUE(fs$is_reml)) {
       "The model was fitted using restricted maximum likelihood. Please note that models with different fixed effects cannot be compared when REML is used. To use ML, switch 'Test method' to 'Likelihood ratio tests'."
     } else {
@@ -676,23 +544,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
       rows      = list(fs_row),
       footnotes = fs_fn
     )
-
-    sz_cols <- list(jaspNg::jasp_col("observations", "Observations", "int"))
-    sz_row  <- list(observations = fs$nobs)
-    grp_names <- names(fs$ngrps)
-    for (gi in seq_along(grp_names)) {
-      gn <- grp_names[gi]
-      g_disp <- prep$safe_to_display[[gn]] %||% gn
-      ckey <- paste0("grp_", gi)
-      sz_cols[[length(sz_cols) + 1L]] <- jaspNg::jasp_col(ckey, g_disp, "int", overtitle = "Levels of RE grouping factors")
-      sz_row[[ckey]] <- as.integer(fs$ngrps[[gn]])
-    }
-    t_sizes <- jaspNg::jasp_report()$table(
-      id      = "fit_summary/sample_sizes",
-      title   = "Sample sizes",
-      columns = sz_cols,
-      rows    = list(sz_row)
-    )
+    t_sizes <- .mm_build_sample_sizes_table(fs$nobs, fs$ngrps, prep$safe_to_display)
     report$section("fit_summary", "Model summary", list(t_fit, t_sizes))
   }
 
@@ -715,41 +567,36 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
 
     ferows <- lapply(seq_len(nrow(mat)), function(i) {
       r <- list(
-        term     = .mm_format_coef_term(fe$rownames[i], prep$fixed_vars_safe, prep$safe_to_display),
-        estimate = as.numeric(mat[i, 1L]),
-        se       = as.numeric(mat[i, 2L])
+        term     = jaspNg::jasp_cell_str(.mm_format_coef_term(fe$rownames[i], prep$fixed_vars_safe, prep$safe_to_display), default = ""),
+        estimate = jaspNg::jasp_cell_num(mat[i, 1L]),
+        se       = jaspNg::jasp_cell_num(mat[i, 2L])
       )
+      p_val <- NA_real_
       if (!is_glm) {
-        r$df   <- as.numeric(mat[i, 3L])
-        r$stat <- as.numeric(mat[i, 4L])
-        if (has_p) r$pval <- as.numeric(mat[i, 5L])
+        r$df   <- jaspNg::jasp_cell_num(mat[i, 3L])
+        r$stat <- jaspNg::jasp_cell_num(mat[i, 4L])
+        if (has_p) { p_val <- mat[i, 5L]; r$pval <- jaspNg::jasp_cell_num(p_val) }
       } else {
-        r$stat <- as.numeric(mat[i, 3L])
-        if (has_p) r$pval <- as.numeric(mat[i, 4L])
+        r$stat <- jaspNg::jasp_cell_num(mat[i, 3L])
+        if (has_p) { p_val <- mat[i, 4L]; r$pval <- jaspNg::jasp_cell_num(p_val) }
       }
-      if (isTRUE(opts$vovk_sellke) && has_p) r$vovkSellke <- jaspStatsNg::js_vovk_sellke_mpr(r$pval)
+      if (isTRUE(opts$vovk_sellke) && has_p) r$vovkSellke <- jaspNg::jasp_cell_num(jaspStatsNg::js_vovk_sellke_mpr(p_val))
       r
     })
     fefns <- c(.mm_msg_interpretability(opts$factor_contrast))
     if (isTRUE(opts$vovk_sellke) && has_p) fefns <- c(fefns, .mm_msg_vovk_sellke())
-    report$table(
-      id        = "fixed_effects",
-      title     = "Fixed Effects Estimates",
-      columns   = fecols,
-      rows      = ferows,
-      footnotes = fefns
-    )
+    report$table(id = "fixed_effects", title = "Fixed Effects Estimates", columns = fecols, rows = ferows, footnotes = fefns)
   }
 
   # 4. Variance / Correlation Estimates
   if (isTRUE(opts$variance_correlation_estimate)) {
     .mm_emit_variance_tables(
-      report          = report,
-      var_corr_list   = fit$var_corr,
-      res_sigma       = fit$res_sigma,
-      safe_vars       = prep$fixed_vars_safe,
-      safe_to_display = prep$safe_to_display,
-      interp_note     = .mm_msg_interpretability(opts$factor_contrast),
+      report           = report,
+      var_corr_list    = fit$var_corr,
+      res_sigma        = fit$res_sigma,
+      safe_vars        = prep$fixed_vars_safe,
+      safe_to_display  = prep$safe_to_display,
+      interp_note      = .mm_msg_interpretability(opts$factor_contrast),
       include_residual = TRUE
     )
   }
@@ -765,9 +612,9 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   # 6. Effects Plots
-  if (length(x_orig) > 0L) {
+  if (length(pvars$x_orig) > 0L) {
     model_emm_df <- NULL
-    if (isTRUE(need_plot_emm)) {
+    if (isTRUE(pvars$need_plot_emm)) {
       plot_df_method <- if (identical(kind, "LMM") && opts$test_method %in% c("satterthwaite", "kenwardRoger")) {
         opts$test_method
       } else {
@@ -775,24 +622,13 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
       }
       model_emm_df <- tryCatch(
         {
-          mb <- get_mer_box()
           gb <- .mm_emm_freq_grid_step(
-            mer_box      = mb,
-            vars_safe    = plot_vars_safe,
-            at_list      = list(),
-            is_glm       = is_glm,
-            df_method    = plot_df_method,
-            force_df     = FALSE,
-            use_response = is_glm
+            mer_box = get_mer_box(), vars_safe = pvars$plot_vars_safe, at_list = list(),
+            is_glm = is_glm, df_method = plot_df_method, force_df = FALSE, use_response = is_glm
           )
           .mm_summarize_emm_grid(
-            emm         = gb$obj,
-            vars_safe   = plot_vars_safe,
-            is_num_safe = prep$is_num_safe,
-            ci_level    = opts$plot_ci_level,
-            is_freq     = TRUE,
-            is_glm      = is_glm,
-            df_method   = plot_df_method
+            emm = gb$obj, vars_safe = pvars$plot_vars_safe, is_num_safe = prep$is_num_safe,
+            ci_level = opts$plot_ci_level, is_freq = TRUE, is_glm = is_glm, df_method = plot_df_method
           )$emm_df
         },
         error = function(e) NULL
@@ -802,30 +638,19 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   # 7. Estimated Marginal Means & Custom Contrasts
-  if (isTRUE(need_emm)) {
-    mb <- get_mer_box()
+  if (length(mm_safe) > 0L) {
     emm_df_method <- if (!is_glm) opts$marginal_means_df else "asymptotic"
     emm_force_df  <- if (!is_glm) isTRUE(opts$marginal_means_df_estimated) else FALSE
     emm_use_resp  <- if (is_glm) isTRUE(opts$marginal_means_response) else TRUE
     emm_at        <- .mm_compute_at_list(prep$df_safe, prep$is_num_safe, mm_safe, opts$marginal_means_sd)
 
     emm_grid_box <- .mm_emm_freq_grid_step(
-      mer_box      = mb,
-      vars_safe    = mm_safe,
-      at_list      = emm_at,
-      is_glm       = is_glm,
-      df_method    = emm_df_method,
-      force_df     = emm_force_df,
-      use_response = emm_use_resp
+      mer_box = get_mer_box(), vars_safe = mm_safe, at_list = emm_at,
+      is_glm = is_glm, df_method = emm_df_method, force_df = emm_force_df, use_response = emm_use_resp
     )
     emm_res <- .mm_summarize_emm_grid(
-      emm         = emm_grid_box$obj,
-      vars_safe   = mm_safe,
-      is_num_safe = prep$is_num_safe,
-      ci_level    = opts$marginal_means_ci_level,
-      is_freq     = TRUE,
-      is_glm      = is_glm,
-      df_method   = emm_df_method
+      emm = emm_grid_box$obj, vars_safe = mm_safe, is_num_safe = prep$is_num_safe,
+      ci_level = opts$marginal_means_ci_level, is_freq = TRUE, is_glm = is_glm, df_method = emm_df_method
     )
     emm_res$test_df <- NULL
     emm_res$stat_is_t <- FALSE
@@ -837,13 +662,8 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     contrs <- if (isTRUE(opts$marginal_means_contrast)) .mm_parse_custom_contrasts(opts$contrasts) else list()
     valid_contrs <- Filter(function(w) length(w) == nrow(emm_res$emm_df), contrs)
     cres <- .mm_compute_freq_contrasts(
-      grid_box     = emm_grid_box,
-      valid_contrs = valid_contrs,
-      ci_level     = opts$marginal_means_ci_level,
-      p_adj        = opts$marginal_means_p_adjustment,
-      is_glm       = is_glm,
-      use_response = emm_use_resp,
-      is_trends    = FALSE
+      grid_box = emm_grid_box, valid_contrs = valid_contrs, ci_level = opts$marginal_means_ci_level,
+      p_adj = opts$marginal_means_p_adjustment, is_glm = is_glm, use_response = emm_use_resp, is_trends = FALSE
     )
     emm_res$contrast_df <- cres$contrast_df
     emm_res$contrast_est_name <- cres$contrast_est_name
@@ -852,32 +672,19 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   }
 
   # 8. Estimated Trends & Custom Contrasts
-  if (isTRUE(need_trends)) {
-    mb <- get_mer_box()
+  if (nzchar(tr_v_safe) && length(tr_m_safe) > 0L) {
     tr_df_method <- if (!is_glm) opts$trends_df else "asymptotic"
     tr_force_df  <- if (!is_glm) isTRUE(opts$trends_df_estimated) else FALSE
     tr_at        <- .mm_compute_at_list(prep$df_safe, prep$is_num_safe, tr_m_safe, opts$trends_sd)
 
     tr_grid_box <- .mm_trends_freq_grid_step(
-      mer_box         = mb,
-      df_safe         = prep$df_safe,
-      fixed_vars_safe = prep$fixed_vars_safe,
-      factor_contrast = opts$factor_contrast,
-      trend_var_safe  = tr_v_safe,
-      vars_safe       = tr_m_safe,
-      at_list         = tr_at,
-      is_glm          = is_glm,
-      df_method       = tr_df_method,
-      force_df        = tr_force_df
+      mer_box = get_mer_box(), df_safe = prep$df_safe, fixed_vars_safe = prep$fixed_vars_safe,
+      factor_contrast = opts$factor_contrast, trend_var_safe = tr_v_safe, vars_safe = tr_m_safe,
+      at_list = tr_at, is_glm = is_glm, df_method = tr_df_method, force_df = tr_force_df
     )
     tr_res <- .mm_summarize_trends_grid(
-      emt            = tr_grid_box$obj,
-      trend_var_safe = tr_v_safe,
-      is_num_safe    = prep$is_num_safe,
-      ci_level       = opts$trends_ci_level,
-      is_freq        = TRUE,
-      is_glm         = is_glm,
-      df_method      = tr_df_method
+      emt = tr_grid_box$obj, trend_var_safe = tr_v_safe, is_num_safe = prep$is_num_safe,
+      ci_level = opts$trends_ci_level, is_freq = TRUE, is_glm = is_glm, df_method = tr_df_method
     )
     tr_res$test_df <- NULL
     tr_res$stat_is_t <- FALSE
@@ -889,13 +696,8 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
     t_contrs <- if (isTRUE(opts$trends_contrast)) .mm_parse_custom_contrasts(opts$trends_contrasts) else list()
     valid_t_contrs <- Filter(function(w) length(w) == nrow(tr_res$tr_df), t_contrs)
     tcres <- .mm_compute_freq_contrasts(
-      grid_box     = tr_grid_box,
-      valid_contrs = valid_t_contrs,
-      ci_level     = opts$trends_ci_level,
-      p_adj        = opts$trends_p_adjustment,
-      is_glm       = is_glm,
-      use_response = FALSE,
-      is_trends    = TRUE
+      grid_box = tr_grid_box, valid_contrs = valid_t_contrs, ci_level = opts$trends_ci_level,
+      p_adj = opts$trends_p_adjustment, is_glm = is_glm, use_response = FALSE, is_trends = TRUE
     )
     tr_res$contrast_df <- tcres$contrast_df
     tr_res$contrast_stat_is_t <- tcres$contrast_stat_is_t

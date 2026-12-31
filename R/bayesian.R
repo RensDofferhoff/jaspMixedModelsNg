@@ -31,22 +31,13 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   # HMC diagnostics (R-hat, ESS) never underflow/overflow; normal-scale untouched.
   is_gauss_id <- identical(kind, "BLMM") ||
     (identical(kind, "BGLMM") && identical(family, "gaussian") && identical(link, "identity"))
-  y_scale <- 1.0
-  if (is_gauss_id) {
-    dep_col <- trimws(strsplit(formula_str, "~", fixed = TRUE)[[1L]][1L])
-    if (dep_col %in% names(df_safe) && is.numeric(df_safe[[dep_col]])) {
-      y_raw <- as.numeric(df_safe[[dep_col]])
-      y_spread <- max(abs(y_raw - mean(y_raw)))
-      if (is.finite(y_spread) && y_spread > 0 && (y_spread < 1e-3 || y_spread > 1e3)) {
-        y_scale <- y_spread
-        df_safe[[dep_col]] <- y_raw / y_scale
-      }
-    }
-  }
+  sc <- .mm_compute_y_scale(df_safe, formula_str, is_gauss_id)
+  df_safe <- sc$df
+  y_scale <- sc$y_scale
 
-  stan_glmer  <- rstanarm::stan_glmer
-  stan_lmer   <- rstanarm::stan_lmer
-  contr.bayes <- stanova::contr.bayes
+  # rstanarm::stan_lmer re-dispatches to unqualified `stan_glmer` via eval.parent()
+  stan_glmer <- rstanarm::stan_glmer
+  stan_lmer  <- rstanarm::stan_lmer
 
   form <- stats::as.formula(formula_str, env = new.env(parent = baseenv()))
   eff_seed <- if (!is.null(seed)) as.integer(seed) else sample.int(.Machine$integer.max, 1L)
@@ -78,7 +69,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     jaspNg::jasp_validation_error(.mm_friendly_fit_error(conditionMessage(model)))
   }
 
-  # Strip C++ stan_fit_instance externalptr from stanfit@.MISC so qs2/CAS serializes cleanly!
+  # Strip C++ stan_fit_instance externalptr from stanfit@.MISC so qs2/CAS serializes cleanly
   if (!is.null(model$stanfit)) {
     model$stanfit@.MISC <- new.env(parent = emptyenv())
   }
@@ -91,17 +82,10 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
            mcmc_adapt_delta, mcmc_max_treedepth, family = NULL, link = NULL,
            seed = 1L) {
     .mm_fit_bayes_impl(
-      df_safe            = df_safe,
-      formula_str        = formula_str,
-      kind               = kind,
-      mcmc_chains        = mcmc_chains,
-      mcmc_samples       = mcmc_samples,
-      mcmc_burnin        = mcmc_burnin,
-      mcmc_adapt_delta   = mcmc_adapt_delta,
-      mcmc_max_treedepth = mcmc_max_treedepth,
-      family             = family,
-      link               = link,
-      seed               = seed
+      df_safe = df_safe, formula_str = formula_str, kind = kind,
+      mcmc_chains = mcmc_chains, mcmc_samples = mcmc_samples, mcmc_burnin = mcmc_burnin,
+      mcmc_adapt_delta = mcmc_adapt_delta, mcmc_max_treedepth = mcmc_max_treedepth,
+      family = family, link = link, seed = seed
     )
   }
 
@@ -111,11 +95,12 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     div_iter  <- rstan::get_num_divergent(model$stanfit)
     low_bfmi  <- length(rstan::get_low_bfmi_chains(model$stanfit))
     max_td    <- rstan::get_num_max_treedepth(model$stanfit)
-    rstan_sum <- .mm_suppress_known_noise(rstan::summary(model$stanfit)$summary)
-    ess_vals  <- rstan_sum[, "n_eff"]
-    rhat_vals <- rstan_sum[, "Rhat"]
-    min_ess   <- if (any(is.nan(ess_vals))) NaN else min(ess_vals, na.rm = TRUE)
-    max_rhat  <- if (any(is.infinite(rhat_vals))) Inf else if (any(is.nan(rhat_vals))) NaN else max(rhat_vals, na.rm = TRUE)
+    draws     <- jaspBayesNg::jb_extract_draws_array(model$stanfit)
+    diag_sum  <- jaspBayesNg::jb_mcmc_diagnostics(draws, max_lag = 0L, interval_type = "eti")$summary
+    ess_vals  <- diag_sum$ess
+    rhat_vals <- diag_sum$rhat
+    min_ess   <- if (any(is.nan(ess_vals)) || all(is.na(ess_vals))) NaN else min(ess_vals, na.rm = TRUE)
+    max_rhat  <- if (any(is.infinite(rhat_vals))) Inf else if (any(is.nan(rhat_vals)) || all(is.na(rhat_vals))) NaN else max(rhat_vals, na.rm = TRUE)
     list(
       div_iter = as.integer(div_iter),
       low_bfmi = as.integer(low_bfmi),
@@ -157,11 +142,7 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
       )
     })
 
-    list(
-      tables = tables,
-      nobs   = as.integer(attr(sm, "nobs")),
-      ngrps  = attr(sm, "ngrps")
-    )
+    list(tables = tables, nobs = as.integer(attr(sm, "nobs")), ngrps = attr(sm, "ngrps"))
   }
 
 .mm_loo_waic_step <- jaspNg::jasp_step(cache = "auto") %jasp%
@@ -185,52 +166,46 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
 .mm_fe_bayes_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(model, ci_level) {
     jaspNg::jasp_check_cancelled()
-    ys <- attr(model, "jasp_y_scale") %||% 1.0
+    ys     <- attr(model, "jasp_y_scale") %||% 1.0
     ci_lvl <- as.numeric(ci_level)[1L]
-    ms <- .mm_suppress_known_noise(
-      rstan::summary(model$stanfit, probs = c(0.5 - 0.5 * ci_lvl, 0.5 + 0.5 * ci_lvl))$summary
-    )
-    rn <- rownames(ms)
-    keep <- !grepl("b[", rn, fixed = TRUE) &
-      !grepl("Sigma[", rn, fixed = TRUE) &
-      !(rn %in% c("mean_PPD", "log-posterior", "sigma"))
-    fe <- ms[keep, , drop = FALSE]
+    draws  <- jaspBayesNg::jb_extract_draws_array(model$stanfit)
+    pnames <- dimnames(draws)[[3L]]
+    keep   <- !grepl("b[", pnames, fixed = TRUE) &
+      !grepl("Sigma[", pnames, fixed = TRUE) &
+      !(pnames %in% c("mean_PPD", "log-posterior", "sigma"))
+    fe_pars <- pnames[keep]
+    if (length(fe_pars) == 0L) {
+      return(list(
+        rownames = character(0), estimate = numeric(0), se = numeric(0),
+        lower = numeric(0), upper = numeric(0), neff = numeric(0), rhat = numeric(0)
+      ))
+    }
+    fe_sum <- jaspBayesNg::jb_mcmc_diagnostics(
+      draws[, , fe_pars, drop = FALSE],
+      ci_level      = ci_lvl,
+      max_lag       = 0L,
+      interval_type = "eti"
+    )$summary
     list(
-      rownames = rownames(fe),
-      estimate = as.numeric(fe[, 1L]) * ys,
-      se       = as.numeric(fe[, 3L]) * ys,
-      lower    = as.numeric(fe[, 4L]) * ys,
-      upper    = as.numeric(fe[, 5L]) * ys,
-      neff     = as.numeric(fe[, 6L]),
-      rhat     = as.numeric(fe[, 7L])
+      rownames = as.character(fe_sum$parameter),
+      estimate = as.numeric(fe_sum$mean) * ys,
+      se       = as.numeric(fe_sum$sd) * ys,
+      lower    = as.numeric(fe_sum$ci_lower) * ys,
+      upper    = as.numeric(fe_sum$ci_upper) * ys,
+      neff     = as.numeric(fe_sum$ess),
+      rhat     = as.numeric(fe_sum$rhat)
     )
   }
 
 .mm_re_bayes_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(model) {
     jaspNg::jasp_check_cancelled()
-    ys <- attr(model, "jasp_y_scale") %||% 1.0
-    vc_raw <- rstanarm:::VarCorr.stanreg(model)
-    var_corr <- lapply(seq_along(vc_raw), function(gi) {
-      tv <- vc_raw[[gi]]
-      list(
-        group  = names(vc_raw)[gi],
-        stddev = attr(tv, "stddev") * ys,
-        corr   = if (length(attr(tv, "stddev")) > 1L) attr(tv, "correlation") else NULL
-      )
-    })
-    res_sigma <- tryCatch(as.numeric(rstanarm:::sigma.stanreg(model)) * ys, error = function(e) NA_real_)
-    re_raw <- rstanarm::ranef(model)
-    ranef_list <- lapply(seq_along(re_raw), function(gi) {
-      rdf <- as.data.frame(re_raw[[gi]])
-      if (ys != 1.0) {
-        for (ci in seq_along(rdf)) {
-          if (is.numeric(rdf[[ci]])) rdf[[ci]] <- rdf[[ci]] * ys
-        }
-      }
-      list(group = names(re_raw)[gi], df = rdf)
-    })
-    list(var_corr = var_corr, res_sigma = res_sigma, ranef_list = ranef_list)
+    .mm_extract_vc_ranef(
+      vc_raw        = rstanarm:::VarCorr.stanreg(model),
+      re_raw        = rstanarm::ranef(model),
+      res_sigma_raw = tryCatch(as.numeric(rstanarm:::sigma.stanreg(model)), error = function(e) NA_real_),
+      y_scale       = attr(model, "jasp_y_scale") %||% 1.0
+    )
   }
 
 .mm_stanova_samples_step <- jaspNg::jasp_step(cache = "auto") %jasp%
@@ -245,12 +220,8 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   function(model, vars_safe, at_list, is_glm, use_response) {
     jaspNg::jasp_check_cancelled()
     .mm_with_contr_bayes(.mm_build_emm_grid(
-      model_obj    = model,
-      vars_safe    = vars_safe,
-      at_list      = at_list,
-      is_freq      = FALSE,
-      is_glm       = is_glm,
-      use_response = use_response
+      model_obj = model, vars_safe = vars_safe, at_list = at_list,
+      is_freq = FALSE, is_glm = is_glm, use_response = use_response
     ))
   }
 
@@ -258,23 +229,17 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   function(model, df_safe, is_glm, trend_var_safe, vars_safe, at_list) {
     jaspNg::jasp_check_cancelled()
     .mm_with_contr_bayes(.mm_build_trends_grid(
-      model_obj      = model,
-      df_safe        = df_safe,
-      trend_var_safe = trend_var_safe,
-      vars_safe      = vars_safe,
-      at_list        = at_list,
-      is_freq        = FALSE,
-      is_glm         = is_glm
+      model_obj = model, df_safe = df_safe, trend_var_safe = trend_var_safe,
+      vars_safe = vars_safe, at_list = at_list, is_freq = FALSE, is_glm = is_glm
     ))
   }
 
 .mm_single_contrast_bayes_step <- jaspNg::jasp_step(cache = "auto") %jasp%
   function(grid, cname, cweights, is_glm, use_response, is_trends) {
     jaspNg::jasp_check_cancelled()
-    cn <- stats::setNames(list(as.numeric(cweights)), cname)
     .mm_with_contr_bayes(.mm_contrast_raw_bayes(
       grid         = grid,
-      contrs_named = cn,
+      contrs_named = stats::setNames(list(as.numeric(cweights)), cname),
       is_glm       = is_glm,
       use_response = use_response,
       is_trends    = is_trends
@@ -289,26 +254,18 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   row_dfs <- list()
   for (nm in names(valid_contrs)) {
     ct_obj <- .mm_single_contrast_bayes_step(
-      grid         = grid,
-      cname        = nm,
-      cweights     = as.numeric(valid_contrs[[nm]]),
-      is_glm       = is_glm,
-      use_response = use_response,
-      is_trends    = is_trends
+      grid = grid, cname = nm, cweights = as.numeric(valid_contrs[[nm]]),
+      is_glm = is_glm, use_response = use_response, is_trends = is_trends
     )
     bsum <- .mm_with_contr_bayes(.mm_summarize_contrast_bayes_obj(
-      ct_obj    = ct_obj,
-      cname     = nm,
-      ci_level  = ci_level,
-      is_trends = is_trends
+      ct_obj = ct_obj, cname = nm, ci_level = ci_level, is_trends = is_trends
     ))
     if (!is.null(bsum)) {
       est_name <- bsum$est_name
       row_dfs[[length(row_dfs) + 1L]] <- bsum$row_df
     }
   }
-  cdf <- if (length(row_dfs) > 0L) do.call(rbind, row_dfs) else NULL
-  list(contrast_df = cdf, contrast_est_name = est_name)
+  list(contrast_df = if (length(row_dfs) > 0L) do.call(rbind, row_dfs) else NULL, contrast_est_name = est_name)
 }
 
 .run_bayesian_mm <- function(data, opts, kind = c("BLMM", "BGLMM")) {
@@ -330,48 +287,36 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   n_rows <- nrow(prep$df_safe)
   max_rows <- 25000L
   jaspNg::jasp_check_limit(
-    "rows",
-    n_rows,
-    max_rows,
-    step_id = "bayesian_mixed_model",
-    title = if (is_glm) "Bayesian Generalized Linear Mixed Models (MCMC)" else "Bayesian Linear Mixed Models (MCMC)",
+    "rows", n_rows, max_rows,
+    step_id     = "bayesian_mixed_model",
+    title       = if (is_glm) "Bayesian Generalized Linear Mixed Models (MCMC)" else "Bayesian Linear Mixed Models (MCMC)",
     overridable = TRUE,
-    message = sprintf(
+    message     = sprintf(
       "Bayesian mixed model MCMC sampling on %s rows exceeds the default interactive limit of %s rows and may take longer to run. Click 'Run anyway' to proceed.",
       format(n_rows, big.mark = ","),
       format(max_rows, big.mark = ",")
     )
   )
 
+  fam_arg <- if (is_glm) opts$family else NULL
+  lnk_arg <- if (is_glm) opts$link else NULL
   model <- tryCatch(
     {
       if (isTRUE(opts$set_seed)) {
         .mm_fit_bayes_step(
-          df_safe            = prep$df_safe,
-          formula_str        = prep$formula_str,
-          kind               = kind,
-          mcmc_chains        = opts$mcmc_chains,
-          mcmc_samples       = opts$mcmc_samples,
-          mcmc_burnin        = opts$mcmc_burnin,
-          mcmc_adapt_delta   = opts$mcmc_adapt_delta,
-          mcmc_max_treedepth = opts$mcmc_max_treedepth,
-          family             = if (is_glm) opts$family else NULL,
-          link               = if (is_glm) opts$link else NULL,
-          seed               = as.integer(opts$seed)
+          df_safe = prep$df_safe, formula_str = prep$formula_str, kind = kind,
+          mcmc_chains = opts$mcmc_chains, mcmc_samples = opts$mcmc_samples,
+          mcmc_burnin = opts$mcmc_burnin, mcmc_adapt_delta = opts$mcmc_adapt_delta,
+          mcmc_max_treedepth = opts$mcmc_max_treedepth, family = fam_arg, link = lnk_arg,
+          seed = as.integer(opts$seed)
         )
       } else {
         .mm_fit_bayes_impl(
-          df_safe            = prep$df_safe,
-          formula_str        = prep$formula_str,
-          kind               = kind,
-          mcmc_chains        = opts$mcmc_chains,
-          mcmc_samples       = opts$mcmc_samples,
-          mcmc_burnin        = opts$mcmc_burnin,
-          mcmc_adapt_delta   = opts$mcmc_adapt_delta,
-          mcmc_max_treedepth = opts$mcmc_max_treedepth,
-          family             = if (is_glm) opts$family else NULL,
-          link               = if (is_glm) opts$link else NULL,
-          seed               = NULL
+          df_safe = prep$df_safe, formula_str = prep$formula_str, kind = kind,
+          mcmc_chains = opts$mcmc_chains, mcmc_samples = opts$mcmc_samples,
+          mcmc_burnin = opts$mcmc_burnin, mcmc_adapt_delta = opts$mcmc_adapt_delta,
+          mcmc_max_treedepth = opts$mcmc_max_treedepth, family = fam_arg, link = lnk_arg,
+          seed = NULL
         )
       }
     },
@@ -380,12 +325,8 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     }
   )
 
-  st_sum <- .mm_stanova_summary_step(
-    model         = model,
-    ci_level      = opts$ci_level,
-    estimate_type = opts$estimate_type
-  )
-  hmc <- .mm_hmc_diagnostics_step(model)
+  st_sum <- .mm_stanova_summary_step(model = model, ci_level = opts$ci_level, estimate_type = opts$estimate_type)
+  hmc    <- .mm_hmc_diagnostics_step(model)
 
   # 1. Stanova summary tables (one per fixed effect term + Intercept)
   ci_pct <- round(100 * opts$ci_level, 1)
@@ -464,26 +405,23 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
 
     rows <- lapply(seq_along(tb$Mean), function(j) {
       r <- list(
-        estimate = tb$Mean[j],
-        se       = tb$MAD_SD[j],
-        lowerCI  = tb$lower[j],
-        upperCI  = tb$upper[j],
-        rhat     = tb$rhat[j],
-        ess_bulk = tb$ess_bulk[j],
-        ess_tail = tb$ess_tail[j]
+        estimate = jaspNg::jasp_cell_num(tb$Mean[j]),
+        se       = jaspNg::jasp_cell_num(tb$MAD_SD[j]),
+        lowerCI  = jaspNg::jasp_cell_num(tb$lower[j]),
+        upperCI  = jaspNg::jasp_cell_num(tb$upper[j]),
+        rhat     = jaspNg::jasp_cell_num(tb$rhat[j]),
+        ess_bulk = jaspNg::jasp_cell_num(tb$ess_bulk[j]),
+        ess_tail = jaspNg::jasp_cell_num(tb$ess_tail[j])
       )
       if (has_lvl) {
-        r$level <- .mm_format_stanova_level(tb$Variable[j], prep$fixed_vars_safe, prep$safe_to_display)
+        r$level <- jaspNg::jasp_cell_str(.mm_format_stanova_level(tb$Variable[j], prep$fixed_vars_safe, prep$safe_to_display), default = "")
       }
       r
     })
 
     stanova_nodes[[ti]] <- jaspNg::jasp_report()$table(
-      id        = paste0("stanova/term_", ti),
-      title     = title_str,
-      columns   = cols,
-      rows      = rows,
-      footnotes = base_fns
+      id = paste0("stanova/term_", ti), title = title_str,
+      columns = cols, rows = rows, footnotes = base_fns
     )
   }
   report$section("stanova", "Model Summary", stanova_nodes)
@@ -513,26 +451,15 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
         jaspNg::jasp_col("loo", "LOO", "number"),
         jaspNg::jasp_col("looSE", "SE (LOO)", "number")
       ),
-      rows = list(list(waic = lw$waic, waicSE = lw$waic_se, loo = lw$loo, looSE = lw$loo_se)),
+      rows = list(list(
+        waic   = jaspNg::jasp_cell_num(lw$waic),
+        waicSE = jaspNg::jasp_cell_num(lw$waic_se),
+        loo    = jaspNg::jasp_cell_num(lw$loo),
+        looSE  = jaspNg::jasp_cell_num(lw$loo_se)
+      )),
       footnotes = fit_fns
     )
-
-    sz_cols <- list(jaspNg::jasp_col("observations", "Observations", "int"))
-    sz_row  <- list(observations = st_sum$nobs)
-    grp_names <- names(st_sum$ngrps)
-    for (gi in seq_along(grp_names)) {
-      gn <- grp_names[gi]
-      g_disp <- prep$safe_to_display[[gn]] %||% gn
-      ckey <- paste0("grp_", gi)
-      sz_cols[[length(sz_cols) + 1L]] <- jaspNg::jasp_col(ckey, g_disp, "int", overtitle = "Levels of RE grouping factors")
-      sz_row[[ckey]] <- as.integer(st_sum$ngrps[[gn]])
-    }
-    t_sizes <- jaspNg::jasp_report()$table(
-      id      = "fit_summary/sample_sizes",
-      title   = "Sample sizes",
-      columns = sz_cols,
-      rows    = list(sz_row)
-    )
+    t_sizes <- .mm_build_sample_sizes_table(st_sum$nobs, st_sum$ngrps, prep$safe_to_display)
     report$section("fit_summary", "Model summary", list(t_fit, t_sizes))
   }
 
@@ -550,13 +477,13 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     )
     ferows <- lapply(seq_along(fe$rownames), function(i) {
       list(
-        term     = .mm_format_coef_term(fe$rownames[i], prep$fixed_vars_safe, prep$safe_to_display),
-        estimate = fe$estimate[i],
-        se       = fe$se[i],
-        lowerCI  = fe$lower[i],
-        upperCI  = fe$upper[i],
-        rhat     = fe$rhat[i],
-        neff     = fe$neff[i]
+        term     = jaspNg::jasp_cell_str(.mm_format_coef_term(fe$rownames[i], prep$fixed_vars_safe, prep$safe_to_display), default = ""),
+        estimate = jaspNg::jasp_cell_num(fe$estimate[i]),
+        se       = jaspNg::jasp_cell_num(fe$se[i]),
+        lowerCI  = jaspNg::jasp_cell_num(fe$lower[i]),
+        upperCI  = jaspNg::jasp_cell_num(fe$upper[i]),
+        rhat     = jaspNg::jasp_cell_num(fe$rhat[i]),
+        neff     = jaspNg::jasp_cell_num(fe$neff[i])
       )
     })
     report$table(
@@ -593,37 +520,25 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   }
 
   # 6. MCMC Sampling Diagnostics
-  if (length(.mm_parse_term_entries(opts$mcmc_diagnostics_horizontal)) > 0L) {
+  if (length(jaspNg::jasp_parse_model_terms(opts$mcmc_diagnostics_horizontal, include_nuisance = FALSE)) > 0L) {
     s_arr <- .mm_stanova_samples_step(model, estimate_type = opts$estimate_type)
     .mm_emit_diagnostic_plots(report, s_arr, prep, opts)
   }
 
   # 7. Effects Plots
-  x_orig <- .mm_parse_var_list(opts$plot_horizontal_axis)
-  if (length(x_orig) > 0L) {
-    t_orig <- .mm_parse_var_list(opts$plot_separate_lines)
-    p_orig <- .mm_parse_var_list(opts$plot_separate_plots)
-    plot_vars_safe <- unique(unname(prep$orig_to_safe[c(x_orig, t_orig, p_orig)]))
-    plot_vars_safe <- plot_vars_safe[!is.na(plot_vars_safe)]
+  pvars <- .mm_compute_plot_vars(opts, prep)
+  if (length(pvars$x_orig) > 0L) {
     model_emm_df <- NULL
-    has_cont_plot <- any(vapply(plot_vars_safe, function(v) isTRUE(prep$is_num_safe[[v]]), logical(1L)))
-    if ((opts$plot_ci_type %in% c("model", "none")) && length(plot_vars_safe) > 0L && !has_cont_plot) {
+    if (isTRUE(pvars$need_plot_emm)) {
       model_emm_df <- tryCatch(
         {
           emm_p <- .mm_emm_bayes_grid_step(
-            model        = model,
-            vars_safe    = plot_vars_safe,
-            at_list      = list(),
-            is_glm       = is_glm,
-            use_response = is_glm
+            model = model, vars_safe = pvars$plot_vars_safe, at_list = list(),
+            is_glm = is_glm, use_response = is_glm
           )
           .mm_with_contr_bayes(.mm_summarize_emm_grid(
-            emm         = emm_p,
-            vars_safe   = plot_vars_safe,
-            is_num_safe = prep$is_num_safe,
-            ci_level    = opts$plot_ci_level,
-            is_freq     = FALSE,
-            is_glm      = is_glm
+            emm = emm_p, vars_safe = pvars$plot_vars_safe, is_num_safe = prep$is_num_safe,
+            ci_level = opts$plot_ci_level, is_freq = FALSE, is_glm = is_glm
           ))$emm_df
         },
         error = function(e) NULL
@@ -639,31 +554,20 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
     emm_use_resp <- if (is_glm) isTRUE(opts$marginal_means_response) else TRUE
     emm_at <- .mm_compute_at_list(prep$df_safe, prep$is_num_safe, mm_safe, opts$marginal_means_sd)
     emm_grid <- .mm_emm_bayes_grid_step(
-      model        = model,
-      vars_safe    = mm_safe,
-      at_list      = emm_at,
-      is_glm       = is_glm,
-      use_response = emm_use_resp
+      model = model, vars_safe = mm_safe, at_list = emm_at,
+      is_glm = is_glm, use_response = emm_use_resp
     )
     emm_res <- .mm_with_contr_bayes(.mm_summarize_emm_grid(
-      emm         = emm_grid,
-      vars_safe   = mm_safe,
-      is_num_safe = prep$is_num_safe,
-      ci_level    = opts$marginal_means_ci_level,
-      is_freq     = FALSE,
-      is_glm      = is_glm
+      emm = emm_grid, vars_safe = mm_safe, is_num_safe = prep$is_num_safe,
+      ci_level = opts$marginal_means_ci_level, is_freq = FALSE, is_glm = is_glm
     ))
     emm_res$test_df <- NULL
     emm_res$stat_is_t <- FALSE
     contrs <- if (isTRUE(opts$marginal_means_contrast)) .mm_parse_custom_contrasts(opts$contrasts) else list()
     valid_contrs <- Filter(function(w) length(w) == nrow(emm_res$emm_df), contrs)
     cres <- .mm_compute_bayes_contrasts(
-      grid         = emm_grid,
-      valid_contrs = valid_contrs,
-      ci_level     = opts$marginal_means_ci_level,
-      is_glm       = is_glm,
-      use_response = emm_use_resp,
-      is_trends    = FALSE
+      grid = emm_grid, valid_contrs = valid_contrs, ci_level = opts$marginal_means_ci_level,
+      is_glm = is_glm, use_response = emm_use_resp, is_trends = FALSE
     )
     emm_res$contrast_df <- cres$contrast_df
     emm_res$contrast_est_name <- cres$contrast_est_name
@@ -679,32 +583,20 @@ MixedModelsBGLMMOptions <- .mm_shared_option_defs("BGLMM")
   if (nzchar(tr_v_safe) && length(tr_m_safe) > 0L) {
     tr_at <- .mm_compute_at_list(prep$df_safe, prep$is_num_safe, tr_m_safe, opts$trends_sd)
     tr_grid <- .mm_trends_bayes_grid_step(
-      model          = model,
-      df_safe        = prep$df_safe,
-      is_glm         = is_glm,
-      trend_var_safe = tr_v_safe,
-      vars_safe      = tr_m_safe,
-      at_list        = tr_at
+      model = model, df_safe = prep$df_safe, is_glm = is_glm,
+      trend_var_safe = tr_v_safe, vars_safe = tr_m_safe, at_list = tr_at
     )
     tr_res <- .mm_with_contr_bayes(.mm_summarize_trends_grid(
-      emt            = tr_grid,
-      trend_var_safe = tr_v_safe,
-      is_num_safe    = prep$is_num_safe,
-      ci_level       = opts$trends_ci_level,
-      is_freq        = FALSE,
-      is_glm         = is_glm
+      emt = tr_grid, trend_var_safe = tr_v_safe, is_num_safe = prep$is_num_safe,
+      ci_level = opts$trends_ci_level, is_freq = FALSE, is_glm = is_glm
     ))
     tr_res$test_df <- NULL
     tr_res$stat_is_t <- FALSE
     t_contrs <- if (isTRUE(opts$trends_contrast)) .mm_parse_custom_contrasts(opts$trends_contrasts) else list()
     valid_t_contrs <- Filter(function(w) length(w) == nrow(tr_res$tr_df), t_contrs)
     tcres <- .mm_compute_bayes_contrasts(
-      grid         = tr_grid,
-      valid_contrs = valid_t_contrs,
-      ci_level     = opts$trends_ci_level,
-      is_glm       = is_glm,
-      use_response = FALSE,
-      is_trends    = TRUE
+      grid = tr_grid, valid_contrs = valid_t_contrs, ci_level = opts$trends_ci_level,
+      is_glm = is_glm, use_response = FALSE, is_trends = TRUE
     )
     tr_res$contrast_df <- tcres$contrast_df
     tr_res$contrast_stat_is_t <- FALSE

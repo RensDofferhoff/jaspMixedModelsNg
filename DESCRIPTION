@@ -24,8 +24,7 @@ Imports:
     rstan,
     rstanarm,
     stanova,
-    stats,
-    utils
+    stats
 Suggests:
     arrow,
     jsonlite,
