@@ -615,7 +615,7 @@ MixedModelsGLMMOptions <- .mm_shared_option_defs("GLMM")
   if (length(pvars$x_orig) > 0L) {
     model_emm_df <- NULL
     if (isTRUE(pvars$need_plot_emm)) {
-      plot_df_method <- if (identical(kind, "LMM") && opts$test_method %in% c("satterthwaite", "kenwardRoger")) {
+      plot_df_method <- if (identical(opts$plot_ci_type, "model") && identical(kind, "LMM") && opts$test_method %in% c("satterthwaite", "kenwardRoger")) {
         opts$test_method
       } else {
         "asymptotic"

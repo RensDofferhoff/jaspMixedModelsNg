@@ -756,3 +756,130 @@ test_that("Consolidated jaspNg/jaspGraphsNg APIs: opt_ci, opt_proportion, jasp_q
   expect_true(length(vio_plots) >= 1L)
   expect_true(grepl('"type":"area"', jsonlite::toJSON(vio_plots[[1L]]$spec, auto_unbox = TRUE), fixed = TRUE))
 })
+
+test_that("Wave 1 P0 regression: plotCiType='mean' on confounded Poisson GLMM uses model response EMMs, not inverted raw means", {
+  set.seed(202L)
+  clinics <- sprintf("C%02d", 1:16)
+  providers <- sprintf("P%02d", 1:8)
+  c_int <- stats::setNames(stats::rnorm(length(clinics), 0, 0.25), clinics)
+  p_int <- stats::setNames(stats::rnorm(length(providers), 0, 0.15), providers)
+  rows <- list()
+  idx <- 0L
+  for (ci in seq_along(clinics)) {
+    c_nm <- clinics[ci]
+    for (rep_i in 1:3) {
+      p_nm <- providers[((ci + rep_i - 2L) %% length(providers)) + 1L]
+      for (th in c("Standard", "Novel")) {
+        d_shift <- if (th == "Standard") -0.8 else 0.8
+        th_eff  <- if (th == "Standard")  0.28 else -0.28
+        dose_z  <- d_shift + stats::rnorm(1L, 0, 0.4)
+        eta     <- 1.35 + th_eff + 0.65 * dose_z + unname(c_int[c_nm]) + unname(p_int[p_nm])
+        idx <- idx + 1L
+        rows[[idx]] <- data.frame(
+          symptom_count = as.numeric(stats::rpois(1L, exp(eta))),
+          therapy       = th,
+          dose_z        = dose_z,
+          clinic        = c_nm,
+          provider      = p_nm,
+          stringsAsFactors = FALSE
+        )
+      }
+    }
+  }
+  df_p <- do.call(rbind, rows)
+  df_p$therapy  <- factor(df_p$therapy, levels = c("Standard", "Novel"))
+  df_p$clinic   <- factor(df_p$clinic, levels = clinics)
+  df_p$provider <- factor(df_p$provider, levels = providers)
+
+  # Confirm Simpson's reversal on raw clinic-aggregated means: Standard < Novel
+  bg <- stats::aggregate(symptom_count ~ clinic + therapy, data = df_p, FUN = mean)
+  raw_std <- mean(bg$symptom_count[bg$therapy == "Standard"])
+  raw_nov <- mean(bg$symptom_count[bg$therapy == "Novel"])
+  expect_lt(raw_std, raw_nov)
+
+  res <- jaspNg::jasp_test_run(
+    jaspMixedModelsNg::MixedModelsGLMM, df_p,
+    list(
+      dependent = "symptom_count",
+      fixedVariables = list("therapy", "dose_z"),
+      randomVariables = list("clinic", "provider"),
+      family = "poisson",
+      link = "log",
+      fixedEffects = list(
+        list(components = list("therapy")),
+        list(components = list("dose_z")),
+        list(components = list("therapy", "dose_z"))
+      ),
+      includeIntercept = TRUE,
+      randomEffects = list(
+        list(
+          value = "clinic", correlations = TRUE,
+          randomComponents = list(
+            list(value = "Intercept", randomSlopes = TRUE),
+            list(value = "dose_z", randomSlopes = TRUE)
+          )
+        ),
+        list(
+          value = "provider", correlations = TRUE,
+          randomComponents = list(
+            list(value = "Intercept", randomSlopes = TRUE)
+          )
+        )
+      ),
+      type = "3",
+      testMethod = "likelihoodRatioTest",
+      factorContrast = "sum",
+      marginalMeansTerms = list("therapy"),
+      marginalMeansResponse = TRUE,
+      plotHorizontalAxis = list("therapy"),
+      plotBackgroundData = list("clinic"),
+      plotBackgroundElement = "boxplot",
+      plotCiType = "mean",
+      plotCiLevel = 0.95,
+      plotEstimatesTable = TRUE,
+      plotLevelsByColor = TRUE,
+      plotLevelsByShape = TRUE
+    )
+  )
+  jaspNg::expect_valid_document(res$document)
+  jaspNg::expect_no_leaked_tokens(res$document, check_ids = TRUE)
+
+  emm_r <- res$table("marginal_means")$rows
+  emm_map <- stats::setNames(
+    vapply(emm_r, function(r) as.numeric(r$estimate), numeric(1L)),
+    vapply(emm_r, function(r) as.character(r[[1L]]), character(1L))
+  )
+  expect_gt(unname(emm_map["Standard"]), unname(emm_map["Novel"]))
+
+  est_r <- res$table("plots/estimates_table")$rows
+  est_by_th <- stats::setNames(est_r, vapply(est_r, function(r) as.character(r$x_col), character(1L)))
+  expect_gt(est_by_th[["Standard"]]$mean, est_by_th[["Novel"]]$mean)
+
+  for (th in c("Standard", "Novel")) {
+    expect_equal(est_by_th[[th]]$mean, unname(emm_map[th]), tolerance = 1e-6)
+    cell_vals <- bg$symptom_count[bg$therapy == th]
+    se_bg <- stats::sd(cell_vals) / sqrt(length(cell_vals))
+    hw <- stats::qt(0.975, df = length(cell_vals) - 1L) * se_bg
+    expect_equal(est_by_th[[th]]$lowerCI, unname(emm_map[th]) - hw, tolerance = 1e-6)
+    expect_equal(est_by_th[[th]]$upperCI, unname(emm_map[th]) + hw, tolerance = 1e-6)
+  }
+
+  plt_node <- Filter(function(n) identical(n$id, "plots/effects_1"), res$document$nodes)[[1L]]
+  fg_ly <- Filter(function(ly) {
+    vals <- ly$data$values
+    (is.data.frame(vals) && "mean" %in% names(vals)) ||
+      (is.list(vals) && length(vals) > 0L && is.list(vals[[1L]]) && !is.null(vals[[1L]]$mean))
+  }, plt_node$spec$layer)[[1L]]
+  fg_vals <- fg_ly$data$values
+  fg_map <- if (is.data.frame(fg_vals)) {
+    stats::setNames(as.numeric(fg_vals$mean), as.character(fg_vals$x_lbl))
+  } else {
+    stats::setNames(
+      vapply(fg_vals, function(r) as.numeric(r$mean), numeric(1L)),
+      vapply(fg_vals, function(r) as.character(r$x_lbl), character(1L))
+    )
+  }
+  expect_gt(unname(fg_map["Standard"]), unname(fg_map["Novel"]))
+  expect_equal(unname(fg_map["Standard"]), unname(emm_map["Standard"]), tolerance = 1e-5)
+  expect_equal(unname(fg_map["Novel"]), unname(emm_map["Novel"]), tolerance = 1e-5)
+})

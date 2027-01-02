@@ -56,7 +56,11 @@
       n <- nrow(sub)
 
       est <- NA_real_; lo <- NA_real_; hi <- NA_real_
-      if ((ci_type %in% c("model", "none")) && !is.null(model_emm_df)) {
+      # Classic `afex::afex_plot` ALWAYS uses model EMMs (response scale for GLMM)
+      # as foreground point estimates across ALL `plotCiType` modes ("model", "mean",
+      # "within", "between", "none"); `plotCiType` only selects the error-bar source.
+      hit <- NULL
+      if (!is.null(model_emm_df) && nrow(model_emm_df) > 0L) {
         m_mask <- rep(TRUE, nrow(model_emm_df))
         if (length(p_cols) > 0L) {
           m_mask <- m_mask & (.mm_combine_factor_cols(model_emm_df, p_cols)$vals == panel_vals)
@@ -65,17 +69,22 @@
         if (has_trace) {
           m_mask <- m_mask & (.mm_combine_factor_cols(model_emm_df, t_cols)$vals == tv)
         }
-        hit <- model_emm_df[m_mask, , drop = FALSE]
-        if (nrow(hit) > 0L) {
+        cand <- model_emm_df[m_mask, , drop = FALSE]
+        if (nrow(cand) > 0L) {
+          hit <- cand
           est <- jaspStatsNg::js_safe_mean(hit$estimate)
-          if (identical(ci_type, "model")) {
-            lo <- jaspStatsNg::js_safe_mean(hit$lower)
-            hi <- jaspStatsNg::js_safe_mean(hit$upper)
-          }
         }
-      } else if (n > 0L) {
+      }
+
+      if (!is.finite(est) && n > 0L) {
         est <- jaspStatsNg::js_safe_mean(sub$y_val)
-        if (!identical(ci_type, "none") && n > 1L) {
+      }
+
+      if (is.finite(est)) {
+        if (identical(ci_type, "model") && !is.null(hit)) {
+          lo <- jaspStatsNg::js_safe_mean(hit$lower)
+          hi <- jaspStatsNg::js_safe_mean(hit$upper)
+        } else if (!identical(ci_type, "none") && n > 1L) {
           vals_for_se <- if (identical(ci_type, "within")) sub$y_adj else sub$y_val
           se <- (jaspStatsNg::js_safe_std(vals_for_se) * morey_mult) / sqrt(n)
           ci <- jaspStatsNg::js_t_ci(est, se, df = n - 1L, ci_level = ci_lvl)

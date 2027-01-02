@@ -860,7 +860,7 @@
     plot_vars_safe <- unique(unname(prep$orig_to_safe[c(x_orig, t_orig, p_orig)]))
     plot_vars_safe <- plot_vars_safe[!is.na(plot_vars_safe)]
     has_cont_plot <- any(vapply(plot_vars_safe, function(v) isTRUE(prep$is_num_safe[[v]]), logical(1L)))
-    need_plot_emm <- (opts$plot_ci_type %in% c("model", "none")) && length(plot_vars_safe) > 0L && !has_cont_plot
+    need_plot_emm <- length(plot_vars_safe) > 0L && !has_cont_plot
   }
   list(x_orig = x_orig, plot_vars_safe = plot_vars_safe, need_plot_emm = need_plot_emm)
 }
